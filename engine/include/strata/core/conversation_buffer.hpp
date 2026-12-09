@@ -7,9 +7,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -48,16 +50,33 @@ public:
     ConversationBuffer(const ConversationBuffer&) = default;
     ConversationBuffer& operator=(const ConversationBuffer&) = default;
     ConversationBuffer(ConversationBuffer&& other) noexcept
-        : segments_(std::move(other.segments_)), size_(std::exchange(other.size_, 0)) {}
+        : segments_(std::move(other.segments_)), external_(std::move(other.external_)),
+          external_offset_(other.external_offset_), size_(std::exchange(other.size_, 0)) {}
     ConversationBuffer& operator=(ConversationBuffer&& other) noexcept {
         if (this == &other) return *this;
         segments_ = std::move(other.segments_);
+        external_ = std::move(other.external_);
+        external_offset_ = other.external_offset_;
         size_ = std::exchange(other.size_, 0);
         return *this;
     }
 
     size_t size() const { return size_; }
     bool empty() const { return size_ == 0; }
+    bool file_backed() const { return external_ != nullptr; }
+    // One scratch block shared by the parts of a single immediate SSD restore.
+    // Visitors consume it before returning. File-backed parts are read-only.
+    struct FileBacking {
+        std::function<bool(uint64_t, uint8_t*, size_t)> read;
+        std::unique_ptr<uint8_t[]> scratch;
+    };
+    static ConversationBuffer from_file(std::shared_ptr<FileBacking> backing, uint64_t offset, size_t n) {
+        ConversationBuffer b;
+        b.external_ = std::move(backing);
+        b.external_offset_ = offset;
+        b.size_ = n;
+        return b;
+    }
     size_t segment_count() const { return segments_.size(); }
     size_t bytes() const {
         size_t n = segments_.capacity() * sizeof(Segment);
@@ -83,6 +102,7 @@ public:
     }
     void resize(size_t n, uint8_t value = 0) { resize_impl(n, &value); }
     void resize_impl(size_t n, const uint8_t* value) {
+        if (external_) throw std::logic_error("cannot resize file-backed conversation K/V");
         if (n > size_) {
             const size_t held = size_;
             const bool growing = held != 0;
@@ -129,9 +149,23 @@ public:
 
     // fn(pointer, count, absolute_offset); false aborts a transfer immediately.
     template<class Fn> bool visit(size_t offset, size_t count, Fn fn) {
+        if (external_) return false;
         return visit_impl(*this, offset, count, fn);
     }
     template<class Fn> bool visit(size_t offset, size_t count, Fn fn) const {
+        if (external_) {
+            if (offset > size_ || count > size_ - offset) return false;
+            uint8_t* scratch = external_->scratch.get();
+            while (count) {
+                const size_t n = std::min(count, segment_bytes);
+                if (!external_->read(external_offset_ + offset, scratch, n) ||
+                    !fn(static_cast<const uint8_t*>(scratch), n, offset)) return false;
+                progress_beat();
+                offset += n;
+                count -= n;
+            }
+            return true;
+        }
         return visit_impl(*this, offset, count, fn);
     }
     bool read(void* target, size_t offset, size_t count) const {
@@ -142,6 +176,16 @@ public:
     }
     bool operator==(const ConversationBuffer& other) const {
         if (size_ != other.size_) return false;
+        if (external_ || other.external_) {
+            std::vector<uint8_t> a(segment_bytes), b(segment_bytes);
+            for (size_t offset = 0; offset < size_;) {
+                const size_t n = std::min(segment_bytes, size_ - offset);
+                if (!read(a.data(), offset, n) || !other.read(b.data(), offset, n) ||
+                    std::memcmp(a.data(), b.data(), n)) return false;
+                offset += n;
+            }
+            return true;
+        }
         size_t a = 0, b = 0, x = 0, y = 0;
         while (a < segments_.size() && b < other.segments_.size()) {
             const auto& left = segments_[a];
@@ -200,6 +244,8 @@ private:
         return count == 0;
     }
     std::vector<Segment> segments_;
+    std::shared_ptr<FileBacking> external_;
+    uint64_t external_offset_ = 0;
     size_t size_ = 0;
 };
 

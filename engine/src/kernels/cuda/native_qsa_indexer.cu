@@ -52,6 +52,9 @@ __device__ __forceinline__ void store_pooled(float* __restrict__ pooled, std::si
         pooled[idx] = val;
     }
 }
+__global__ void pack_pooled_row(float* pooled, std::size_t offset, const float* row) {
+    store_pooled<true>(pooled, offset + threadIdx.x, row[threadIdx.x]);
+}
 // TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
 // no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
 // with it merely skipped at run time, the compiled default path changed its results).
@@ -287,6 +290,10 @@ bool overlaps(Span a, Span b) {
 } // namespace
 
 void native_qsa_indexer_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
+
+void native_qsa_indexer_pack_pooled_row(float* pooled, size_t offset, const float* row, void* stream) {
+    pack_pooled_row<<<1, D, 0, static_cast<cudaStream_t>(stream)>>>(pooled, offset, row);
+}
 bool native_qsa_indexer_enabled() { return enabled.load(std::memory_order_relaxed); }
 void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_pos_device,
                                      int pos_stride, int n_steps, int32_t pos_base,

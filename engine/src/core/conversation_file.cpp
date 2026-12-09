@@ -173,7 +173,7 @@ public:
     }
     // a session to restore: the name itself is opened, never what a link or reparse point there points to; it must be
     // an ordinary disk file with one name
-    bool open_session(const std::string& path, uint64_t& size) {
+    bool open_session(const std::string& path, uint64_t& size, bool /*buffered*/ = false) {
         std::wstring w;
         if (!wide(path, w)) { refused_ = true; error_ = "the path is not valid UTF-8"; return false; }
         h_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -355,7 +355,7 @@ public:
     }
     // a session to restore: the name itself is opened, never what a symbolic link there points to; it must be a
     // regular file with one name (no hard link to a file elsewhere).  Checked on the opened descriptor.
-    bool open_session(const std::string& path, uint64_t& size) {
+    bool open_session(const std::string& path, uint64_t& size, bool buffered = false) {
         fd_ = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);   // NONBLOCK: a FIFO cannot hang
         if (fd_ < 0) {
             refused_ = errno == ELOOP;
@@ -370,7 +370,7 @@ public:
         const int fl = ::fcntl(fd_, F_GETFL);
         if (fl >= 0) ::fcntl(fd_, F_SETFL, fl & ~O_NONBLOCK);
         size = (uint64_t) st.st_size;
-        try_direct();
+        if (!buffered) try_direct();
         return true;
     }
     // a model input: links followed (model folders are often linked)
@@ -594,14 +594,21 @@ public:
     SessionError kind() const { return buf_ ? f_.kind() : SessionError::memory; }
     bool read(void* p, size_t n) {
         uint8_t* d = static_cast<uint8_t*>(p);
+        return consume(n, [&](const uint8_t* src, size_t c) {
+            std::memcpy(d, src, c);
+            d += c;
+        });
+    }
+    template<class F> bool consume(size_t n, F fn) {
         while (n) {
             if (at_ == have_ && !fill()) return false;
             const size_t c = std::min(n, have_ - at_);
-            std::memcpy(d, buf_.get() + at_, c);
-            at_ += c; d += c; n -= c;
+            fn(buf_.get() + at_, c);
+            at_ += c; n -= c;
         }
         return true;
     }
+    uint64_t position() const { return total_ - have_ + at_; }
     std::optional<Ticker> progress;
     uint64_t expected = 0;
 private:
@@ -725,6 +732,7 @@ struct In {
     const SessionReadLimits& limits;
     SessionError kind = SessionError::invalid;
     size_t kv_layer = 0;
+    std::shared_ptr<ConversationBuffer::FileBacking> backing;
     bool fail(const std::string& m) { if (error.empty()) error = "session file: " + m; return false; }
     bool raw(void* p, size_t c) {
         if (c > left) return fail("payload ends early");
@@ -754,6 +762,15 @@ struct In {
         uint64_t n = 0;
         const uint64_t limit = kv_layer < limits.max_kv_bytes.size() ? limits.max_kv_bytes[kv_layer][part] : UINT64_MAX;
         if (!count(n, 1, limit)) return false;
+        if (backing && n) {
+            b = ConversationBuffer::from_file(backing, f->position(), (size_t) n);
+            if (!f->consume((size_t) n, [&](const uint8_t* p, size_t c) { hash.update(p, c); })) {
+                kind = f->kind();
+                return fail("read error: " + f->error());
+            }
+            left -= n;
+            return true;
+        }
         b = {};
         b.resize((size_t) n);
         return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
@@ -1240,6 +1257,12 @@ bool session_file_write(const std::string& path, const SavedConversation& meta, 
     return write_guarded(path, meta, &kv, id, bytes, error, options, status);
 }
 
+uint64_t session_file_size(const SavedConversation& meta, const std::vector<SessionKvSource>& kv) {
+    Out sizing;
+    put_payload(sizing, meta, &kv);
+    return sizing.overflow ? UINT64_MAX : sat_add(sizing.n, kHeader + kTrailer);
+}
+
 bool session_file_write(const std::string& path, const SavedConversation& image, const SessionFileIdentity& id,
                         size_t& bytes, std::string& error, const SessionWriteOptions& options, SessionStatus* status) {
     return write_guarded(path, image, nullptr, id, bytes, error, options, status);
@@ -1251,9 +1274,11 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     error.clear();
     st = {};
     st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
-    RawFile raw;
+    RawFile raw_owned;
+    auto backing_file = limits.file_backed_kv ? std::make_shared<RawFile>() : nullptr;
+    RawFile& raw = backing_file ? *backing_file : raw_owned;
     uint64_t size = 0;
-    if (!raw.open_session(path, size)) {
+    if (!raw.open_session(path, size, limits.file_backed_kv)) {
         st.error = raw.refused() ? SessionError::invalid : raw.kind();
         error = "session file: " + path + ": " + raw.error();
         return false;
@@ -1290,7 +1315,14 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     }
     if (limits.admit) {
         std::string why;
-        if (!limits.admit(session_read_peak_bytes(size), why)) {
+        uint64_t need = session_read_peak_bytes(size);
+        if (backing_file) {
+            // Only the running state is materialized, with one file reader and one copy buffer.
+            SessionReadLimits state_limits = limits;
+            state_limits.max_kv_layers = 0;
+            need = sat_add(std::min(size, session_read_max_file_bytes(state_limits)), 2 * kBlock + (1u << 20));
+        }
+        if (!limits.admit(need, why)) {
             st.error = SessionError::memory;
             error = "session file: " + why;
             return false;
@@ -1298,6 +1330,13 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     }
     SavedConversation parsed;
     In in{&f, SessionHasher(0), payload, error, limits};
+    if (backing_file) {
+        in.backing = std::make_shared<ConversationBuffer::FileBacking>();
+        in.backing->scratch = std::make_unique_for_overwrite<uint8_t[]>(ConversationBuffer::segment_bytes);
+        in.backing->read = [backing_file](uint64_t at, uint8_t* data, size_t n) {
+            return backing_file->read_at(at, data, n);
+        };
+    }
     if (!get_payload(in, parsed)) { st.error = in.kind; return false; }
     if (in.left) { error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes"; return false; }
     uint8_t t[kTrailer];

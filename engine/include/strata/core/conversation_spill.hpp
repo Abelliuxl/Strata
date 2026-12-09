@@ -322,6 +322,23 @@ public:
     /// lock, under a budget reserved for it.
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
+        return put_file(image, id, need, false, error, serial_out, [&](const std::string& path, size_t& written) {
+            return session_file_write(path, image, id, written, error);
+        });
+    }
+
+    bool put(const SavedConversation& meta, const std::vector<SessionKvSource>& kv, const SessionFileIdentity& id,
+             const SessionWriteOptions& options, std::string& error) {
+        return put_file(meta, id, session_file_size(meta, kv), true, error, nullptr,
+                        [&](const std::string& path, size_t& written) {
+            return session_file_write(path, meta, kv, id, written, error, options);
+        });
+    }
+
+private:
+    template<class Write>
+    bool put_file(const SavedConversation& image, const SessionFileIdentity& id, uint64_t need, bool keep_previous,
+                  std::string& error, uint64_t* serial_out, Write write) {
         uint64_t serial = 0;
         std::filesystem::path f;
         {
@@ -330,16 +347,20 @@ public:
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
             while (!budget_.reserve(need)) {
                 if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
-                size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
-                for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
-                    if (superseded_by(entries_[i], image)) victim = i;
-                drop_locked(victim != SIZE_MAX ? victim : lru_locked());
+                size_t victim = SIZE_MAX;
+                for (size_t i = 0; i < entries_.size(); ++i) {
+                    const bool older_revision = superseded_by(entries_[i], image);
+                    if (older_revision && !keep_previous) { victim = i; break; }
+                    if (!older_revision && (victim == SIZE_MAX || entries_[i].used < entries_[victim].used)) victim = i;
+                }
+                if (victim == SIZE_MAX) { error = "no room to replace the previous SSD entry safely"; return false; }
+                drop_locked(victim);
             }
             serial = next_serial_++;
             f = ns_.file_for(serial);
         }
         size_t written = 0;
-        const bool ok = session_file_write(f.string(), image, id, written, error);
+        const bool ok = write(f.string(), written);
         if (!ok) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
@@ -374,6 +395,7 @@ public:
         return true;
     }
 
+public:
     /// The entry and the prefix it gives `prompt`, by the RAM cache's rule (ConversationCache::best): its live state or a
     /// checkpoint, same pictures, same steering; ties prefer the newest.  Reach it by `serial` (find / take_serial).
     template <class Token>
@@ -424,11 +446,12 @@ public:
         const bool keep = persistent_now();
         SavedConversation image;
         size_t read = 0;
-        const bool ok = session_file_read(f.string(), id, image, read, error, limits);
+        SessionStatus status;
+        const bool ok = session_file_read(f.string(), id, image, read, error, limits, &status);
         if (!keep) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
-        } else if (!ok) {
+        } else if (!ok && !(limits.file_backed_kv && status.error == SessionError::memory)) {
             drop_serial(serial);   // (a file that does not read back is not tried again)
         }
         if (ok) out = std::move(image);

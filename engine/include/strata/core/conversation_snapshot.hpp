@@ -9,6 +9,8 @@
 
 namespace strata::core {
 
+inline constexpr char kConversationFileReadError[] = "conversation snapshot: could not read file-backed K/V";
+
 // Caller synchronizes the device before saving, and after restoring all layers.
 // include_index is false for the draft layer (its attention has no indexer).
 size_t conversation_kv_bytes(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index);

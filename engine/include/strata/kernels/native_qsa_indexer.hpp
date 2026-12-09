@@ -8,6 +8,7 @@ namespace strata::kernels {
 // native QSA norm/gate switch; existing captures retain their selected kernels.
 void native_qsa_indexer_set_enabled(bool enabled);
 bool native_qsa_indexer_enabled();
+void native_qsa_indexer_pack_pooled_row(float* pooled, size_t offset, const float* row, void* stream);
 
 // Pinned F16 raw-key cache / F32 pooling / weighted RMSNorm / text IMRoPE.
 // Fixed single-sequence geometry: idx_dim=128, idx_block=4, n_rot=64.

@@ -680,6 +680,11 @@ class ConvCacheLog:
     EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
                        r"(?: evictions=(\d+))?")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
+    DISK_ON = re.compile(r"conversation cache: SSD tier in .+, up to (\d+) MiB")
+    DISK_ADOPTED = re.compile(r"(\d+) conversations? adopted from the last run, (\d+) MiB")
+    DISK_IO = re.compile(
+        r"conversation cache: (spilled|read) (\d+) tokens .*?the SSD tier.*?; on SSD (\d+), (\d+) MiB")
+    DISK_FAILED = re.compile(r"conversation cache: could not (?:spill|read) \d+ tokens .*?the SSD tier")
     # #6081: a park the cache refused, by reason (the engine's "skip parking (...)" / "allocation failed" lines; a
     # "skipped N tokens" line is put()'s refusal).  The first match names the reason; any other text is the size
     # estimate's own error ("estimate").
@@ -791,6 +796,29 @@ class ConvCacheLog:
             if "conversation cache:" not in line:
                 if self.CLEARED.fullmatch(line):
                     self.state["parked"] = self.state["bytes"] = 0
+                    self.state["disk_files"] = self.state["disk_mib"] = 0
+                continue
+            st = self.state
+            m = self.DISK_ON.search(line)
+            if m:
+                st["disk_on"], st["disk_cap_mib"] = True, int(m.group(1))
+                adopted = self.DISK_ADOPTED.search(line)
+                if adopted:
+                    st["disk_files"], st["disk_mib"] = int(adopted.group(1)), int(adopted.group(2))
+                continue
+            m = self.DISK_IO.search(line)
+            if m:
+                st["disk_on"], st["disk_files"], st["disk_mib"] = True, int(m.group(3)), int(m.group(4))
+                if m.group(1) == "spilled":
+                    st["disk_writes"] += 1
+                    st["last_event"], st["last_tokens"], st["last_at"] = "parked on disk", int(m.group(2)), now
+                    if "(conversation switch)" in line:
+                        st["parks"] += 1
+                else:
+                    st["disk_reads"] += 1
+                continue
+            if self.DISK_FAILED.search(line):
+                self._refused("ssd")
                 continue
             m = self.EVENT.search(line)
             if m:

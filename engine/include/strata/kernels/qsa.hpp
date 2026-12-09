@@ -387,4 +387,8 @@ inline bool qsa_idx_fp8_enabled() {
     return on;
 }
 
+inline size_t qsa_idx_pooled_element_bytes() {
+    return qsa_idx_fp8_enabled() ? sizeof(uint8_t) : sizeof(float);
+}
+
 }  // namespace strata::kernels

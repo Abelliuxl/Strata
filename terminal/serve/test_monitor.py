@@ -255,6 +255,29 @@ class ConversationCacheCard(unittest.TestCase):
             self.assertEqual(c.poll(str(log), log.stat().st_size)["parked"], 0)   # the engine started again
             self.assertEqual(c.poll(None, None)["parked"], 0)
 
+    def test_strata_ssd_switch_counters(self):
+        from serve.server import ConvCacheLog
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "strata.log"
+            log.write_text(
+                "strata serve: conversation cache: SSD tier in /x, up to 32768 MiB, kept across restarts: "
+                "2 conversations adopted from the last run, 700 MiB\n",
+                encoding="utf-8",
+            )
+            cache = ConvCacheLog()
+            st = cache.poll(str(log), 0)
+            self.assertTrue(st["disk_on"])
+            self.assertEqual((st["disk_files"], st["disk_mib"], st["disk_cap_mib"]), (2, 700, 32768))
+            with log.open("a", encoding="utf-8") as f:
+                f.write("strata serve: conversation cache: read 4000 tokens back from the SSD tier in 8.0 ms "
+                        "(this prompt starts with 4000 of them); on SSD 2, 700 MiB\n"
+                        "strata serve: conversation cache: spilled 5000 tokens to the SSD tier "
+                        "(conversation switch) in 9.0 ms; on SSD 3, 800 MiB\n" + self.RESTORE)
+            st = cache.poll(str(log), 0)
+            self.assertEqual((st["disk_writes"], st["disk_reads"], st["parks"], st["restores"]), (1, 1, 1, 1))
+            self.assertEqual((st["disk_files"], st["disk_mib"]), (3, 800))
+
     SKIPS = [
         "strata serve: conversation cache: skip parking (12 tokens, below the 512 minimum ...)\n",
         "strata serve: conversation cache: skip parking (snapshot 9000 MiB exceeds available budget)\n",

@@ -2,6 +2,9 @@
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#include "strata/kernels/native_qsa_indexer.hpp"
+#endif
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -60,6 +63,29 @@ bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool que
     return false;
 }
 
+bool restore_pooled_row(const QsaState& st, size_t tokens, const ModelGeometry& g, const float* row,
+                        std::string& error, bool queued = false) {
+    const size_t offset = tokens / strata::kernels::qsa_real_shapes().idx_block * g.idx_key_dim;
+    if (!strata::kernels::qsa_idx_fp8_enabled())
+        return copy(st.idx_pooled + offset, row, g.idx_key_dim * sizeof(float), error, queued);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    cudaStream_t stream = nullptr;
+    cudaError_t status = conversation_detail::private_stream(stream);
+    if (status == cudaSuccess) {
+        strata::kernels::native_qsa_indexer_pack_pooled_row(st.idx_pooled, offset, row, (void*) stream);
+        status = cudaGetLastError();
+        if (status == cudaSuccess && !queued) status = cudaStreamSynchronize(stream);
+    }
+    if (status != cudaSuccess) {
+        error = std::string("conversation snapshot pooled index restore: ") + cudaGetErrorString(status);
+        return false;
+    }
+    return true;
+#else
+    return fail(error, "FP8 pooled index restore requires native CUDA");
+#endif
+}
+
 // The session's carve (#216): `qsa_states` keeps global ordinals and holds the owned ones
 // [qsa_ord0, qsa_ord0 + qsa_alloc); `gdn_state` holds `gdn_alloc` rows. A whole-model session owns every layer.
 size_t owned_qsa(const SessionState& ss) { return (size_t) std::max<int64_t>(ss.qsa_alloc, 0); }
@@ -86,7 +112,9 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
         if (!st.idx_tail || !st.idx_dead || !st.idx_block_pos || !st.idx_pooled ||
             st.max_cells < 0 || tokens > (uint64_t) st.max_cells ||
             (tokens && tokens / (uint64_t) block >= (uint64_t) std::max<int64_t>(0, st.idx_pooled_rows)) ||
-            !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim, sizeof(float)}))
+            !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim,
+                                    strata::kernels::qsa_idx_pooled_element_bytes()}) ||
+            (st.idx_pooled_allocation_bytes && pooled_bytes > st.idx_pooled_allocation_bytes))
             return fail(error, "invalid indexer running-state target");
     }
     return true;
@@ -476,10 +504,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         if (!copy(st.idx_tail, c.tails.data() + j * z.tail, z.tail, error) ||
             !copy(st.idx_dead, c.dead.data() + j * z.dead, z.dead, error) ||
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
-        if (!c.ids.empty()) {
-            const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
-        }
+        if (!c.ids.empty() && !restore_pooled_row(st, c.ids.size(), g, st.idx_dead, error)) return false;
     }
     const size_t tokens = c.ids.size();
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
@@ -508,10 +533,7 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         const auto& b = owned(to, j);
         if (!acopy(b.idx_tail, a.idx_tail, zf.tail) || !acopy(b.idx_dead, a.idx_dead, zf.dead) ||
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
-        if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
-            const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
-        }
+        if (!ids.empty() && !restore_pooled_row(b, ids.size(), g, a.idx_dead, error, queued)) return false;
     }
     const size_t tokens = ids.size();
     to.ple_prev[0] = tokens >= 2 ? ids[tokens - 2] : -1;

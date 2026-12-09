@@ -190,6 +190,15 @@ int main() {
         check(read == written, "read reports the file size");
         check(same(original, back), "round trip is identical");
     }
+    {
+        SessionReadLimits limits;
+        limits.file_backed_kv = true;
+        SavedConversation back;
+        size_t read = 0;
+        check(session_file_read(good.string(), id, back, read, error, limits), "read with file-backed K/V");
+        check(!back.kv.empty() && back.kv.front().k.file_backed() && same(original, back),
+              "file-backed K/V matches the in-memory image");
+    }
     // writing twice produces the same bytes (deterministic format)
     {
         const fs::path again = dir / "again.bin";
@@ -237,6 +246,9 @@ int main() {
         auto d = image; d[at] ^= 0x40;
         const fs::path p = dir / "flip.bin"; spit(p, d);
         check(rejects(p, id), "corrupted byte rejected");
+        SessionReadLimits limits;
+        limits.file_backed_kv = true;
+        check(rejects(p, id, nullptr, limits), "file-backed K/V is validated before restore");
     }
     // other model or other configuration
     check(rejects(good, {id.model ^ 1, id.config}, "model"), "different model fingerprint rejected");
