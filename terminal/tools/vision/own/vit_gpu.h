@@ -63,11 +63,25 @@ public:
     // needs more).  `g` must be supported().
     bool load(const Gguf& gg, const VitGeometry& g, int device, int max_patches, std::string& err);
 
+    // Host-streamed mode (0 MiB permanent VRAM): keeps all weights in host RAM and streams layers
+    // double-buffered over PCIe inside encode_with_arena(), using a temporary device arena supplied
+    // by the caller (e.g. borrowed ExpertCache tail slots).
+    bool load_host_streamed(const Gguf& gg, const VitGeometry& g, int device, std::string& err);
+
+    // Total temporary VRAM bytes needed by encode_with_arena() for a picture with `patches` patches.
+    size_t arena_bytes_needed(int patches) const;
+
+    // Encodes `img` using caller-supplied temporary VRAM `[arena, arena + arena_bytes)` (0 MiB VRAM retained).
+    bool encode_with_arena(const PreparedImage& img, void* arena, size_t arena_bytes,
+                           std::vector<float>& rows, int& nx, int& ny, std::string& err);
+
     // Same contract as VitRef::encode.
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 
     // Bytes of device memory held now (weights + work buffers).
     size_t device_bytes() const;
+    size_t host_bytes() const;
+    const VitGeometry& geometry() const;
 
 private:
     std::unique_ptr<VitGpuImpl> impl_;

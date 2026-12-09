@@ -564,6 +564,22 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   add_executable(strata src/program/generate.cpp)
   strata_utf8_manifest(strata)
+  if(STRATA_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../terminal/tools/vision/own/vit_gpu.cu")
+    set(_vit_dir "${CMAKE_CURRENT_SOURCE_DIR}/../terminal/tools/vision/own")
+    add_library(strata_inline_vision STATIC
+      ${_vit_dir}/gguf_lite.cpp
+      ${_vit_dir}/vit_geometry.cpp
+      ${_vit_dir}/image_prep.cpp
+      ${_vit_dir}/image_resize.cpp
+      ${_vit_dir}/vit_gpu.cu)
+    set_source_files_properties(${_vit_dir}/image_resize.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    target_include_directories(strata_inline_vision PUBLIC ${_vit_dir} ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
+    target_compile_definitions(strata_inline_vision PUBLIC STRATA_VIT_CUDA=1 STRATA_VIT_GPU=1)
+    target_link_libraries(strata_inline_vision PUBLIC CUDA::cudart CUDA::cublas)
+    set_target_properties(strata_inline_vision PROPERTIES CUDA_STANDARD 17 CUDA_SEPARABLE_COMPILATION OFF)
+    target_link_libraries(strata PRIVATE strata_inline_vision)
+    target_compile_definitions(strata PRIVATE STRATA_INLINE_VISION=1)
+  endif()
   if(MSVC)
     # Match Linux's 8 MiB default thread stack so wide-window builds never approach the 1 MiB MSVC default.
     target_link_options(strata PRIVATE "LINKER:/STACK:8388608")

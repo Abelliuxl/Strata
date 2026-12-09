@@ -467,6 +467,26 @@ struct VitGpuImpl {
     uint16_t* d_q8_f16 = nullptr;     // shared F16 dequant scratch for compact Q8_0 weight matrices (#6470)
     size_t q8_scratch_elems = 0;
 
+    // Host-streamed mode (0 MiB permanent VRAM): fixed tensors + per-layer packed blobs in host RAM.
+    struct HostMatDesc { size_t off = 0; Kind kind = K_BF16; int rows = 0, cols = 0; bool is_q8 = false; };
+    struct HostLayerBlob {
+        std::vector<uint8_t> blob;
+        size_t ln1_w = 0, ln1_b = 0, ln2_w = 0, ln2_b = 0, qkv_b = 0, o_b = 0, up_b = 0, down_b = 0;
+        HostMatDesc qkv, o, up, down;
+    };
+    bool host_streamed = false;
+    std::vector<uint8_t> fixed_blob;
+    size_t h_patch_w = 0, h_patch_b = 0, h_pos = 0, h_post_w = 0, h_post_b = 0, h_mm0_b = 0, h_mm2_b = 0;
+    HostMatDesc h_mm0, h_mm2;
+    std::vector<HostLayerBlob> h_layers;
+    size_t max_layer_blob_bytes = 0;
+    size_t total_host_bytes = 0;
+    cudaStream_t copy_stream = nullptr;
+    cudaEvent_t ev_copied[2] = {nullptr, nullptr};
+    cudaEvent_t ev_done[2] = {nullptr, nullptr};
+    uint8_t* h_stage[2] = {nullptr, nullptr};
+    size_t h_stage_bytes = 0;
+
     int cap_patches = 0;
     // Work buffers, sized for cap_patches patches N (D = width).  The GPU memory is what a reader costs next to the engine, so the matrix products run in
     // chunks of kRows tokens: only the residual stream, the attention context and the 16-bit q, k, v and GEMM input are N rows long.
@@ -687,8 +707,131 @@ struct VitGpuImpl {
 #if defined(STRATA_VIT_HIPBLASLT)
         lt_close();
 #endif
+        for (int i = 0; i < 2; ++i) {
+            if (ev_copied[i]) (void) cudaEventDestroy(ev_copied[i]);
+            if (ev_done[i]) (void) cudaEventDestroy(ev_done[i]);
+            if (h_stage[i]) (void) cudaFreeHost(h_stage[i]);
+        }
+        if (copy_stream) (void) cudaStreamDestroy(copy_stream);
         for (void* p : allocs) (void) cudaFree(p);
         if (blas) cublasDestroy(blas);
+    }
+    static size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
+    static size_t append_bytes(std::vector<uint8_t>& buf, const void* src, size_t nbytes) {
+        const size_t off = align256(buf.size());
+        buf.resize(off + nbytes);
+        if (nbytes > 0) std::memcpy(buf.data() + off, src, nbytes);
+        return off;
+    }
+    bool pack_host_f32(std::vector<uint8_t>& buf, size_t& off, const Gguf& gg, const std::string& name, std::string& err) {
+        const GgufTensorInfo* t = gg.tensor(name);
+        if (!t) { err = "the mmproj file lacks the tensor " + name; return false; }
+        std::vector<float> h((size_t) t->nelem());
+        if (!gg.read_f32(*t, h.data(), err)) return false;
+        off = append_bytes(buf, h.data(), h.size() * 4);
+        return true;
+    }
+    bool pack_host_matrix(std::vector<uint8_t>& buf, HostMatDesc& desc, const Gguf& gg, const std::string& name, std::string& err) {
+        const GgufTensorInfo* t = gg.tensor(name);
+        if (!t || t->ne.size() != 2) { err = "the mmproj file lacks the matrix " + name; return false; }
+        desc.cols = (int) t->ne[0];
+        desc.rows = (int) t->ne[1];
+        desc.is_q8 = false;
+        const size_t n = (size_t) t->nelem();
+        std::vector<unsigned char> raw;
+        if (t->type == GT_BF16 && bf16_mode == BF16_TO_F16) {
+            raw.resize(n * 2);
+            if (!gg.read_raw(*t, raw.data(), err)) return false;
+            const long long ov = bf16_count_beyond_f16((const uint16_t*) raw.data(), (long long) n);
+            desc.kind = bf16_matrix_fits_f16(ov) ? K_HF : K_BF16;
+            if (desc.kind == K_HF) {
+                uint16_t* u16 = reinterpret_cast<uint16_t*>(raw.data());
+                for (size_t i = 0; i < n; ++i) {
+                    const uint32_t bits = (uint32_t) u16[i] << 16;
+                    float f;
+                    std::memcpy(&f, &bits, 4);
+                    u16[i] = host_f32_to_f16(f);
+                }
+            }
+        } else if (t->type == GT_BF16 && bf16_mode == BF16_ROUNDED) {
+            std::vector<float> f(n);
+            if (!gg.read_f32(*t, f.data(), err)) return false;
+            raw.resize(n * 2);
+            desc.kind = K_BH;
+            for (size_t i = 0; i < n; ++i) {
+                const uint16_t u = host_f32_to_f16(f[i]);
+                std::memcpy(&raw[i * 2], &u, 2);
+            }
+        } else if (t->type == GT_F16 || t->type == GT_BF16) {
+            raw.resize(n * 2);
+            if (!gg.read_raw(*t, raw.data(), err)) return false;
+            desc.kind = t->type == GT_F16 ? K_F16 : K_BF16;
+        } else if (t->type == GT_Q8_0 && !q8_expand && (n % 32 == 0) && t->nbytes == (n / 32) * 34) {
+            raw.resize((size_t) t->nbytes);
+            if (!gg.read_raw(*t, raw.data(), err)) return false;
+            desc.kind = K_F16;
+            desc.is_q8 = true;
+            if (n > q8_scratch_elems) q8_scratch_elems = n;
+        } else {
+            std::vector<float> f(n);
+            if (!gg.read_f32(*t, f.data(), err)) return false;
+            raw.resize(n * 2);
+            const bool bf = t->type == GT_F32;
+            desc.kind = bf ? K_BF16 : K_F16;
+            for (size_t i = 0; i < n; ++i) {
+                const uint16_t u = bf ? host_f32_to_bf16(f[i]) : host_f32_to_f16(f[i]);
+                std::memcpy(&raw[i * 2], &u, 2);
+            }
+        }
+        desc.off = append_bytes(buf, raw.data(), raw.size());
+        return true;
+    }
+    static DevW bind_mat(uint8_t* base, const HostMatDesc& d) {
+        DevW w;
+        w.p = base + d.off;
+        w.kind = d.kind;
+        w.rows = d.rows;
+        w.cols = d.cols;
+        w.is_q8 = d.is_q8;
+        return w;
+    }
+    static DevLayer bind_layer(uint8_t* base, const HostLayerBlob& hl) {
+        DevLayer L;
+        L.ln1_w = reinterpret_cast<float*>(base + hl.ln1_w);
+        L.ln1_b = reinterpret_cast<float*>(base + hl.ln1_b);
+        L.ln2_w = reinterpret_cast<float*>(base + hl.ln2_w);
+        L.ln2_b = reinterpret_cast<float*>(base + hl.ln2_b);
+        L.qkv_b = reinterpret_cast<float*>(base + hl.qkv_b);
+        L.o_b = reinterpret_cast<float*>(base + hl.o_b);
+        L.up_b = reinterpret_cast<float*>(base + hl.up_b);
+        L.down_b = reinterpret_cast<float*>(base + hl.down_b);
+        L.qkv = bind_mat(base, hl.qkv);
+        L.o = bind_mat(base, hl.o);
+        L.up = bind_mat(base, hl.up);
+        L.down = bind_mat(base, hl.down);
+        return L;
+    }
+    size_t work_bytes_for(int patches, size_t& out_sp_elems) const {
+        const size_t N = (size_t) std::max(patches, 16);
+        const size_t D = (size_t) g.width;
+        const size_t F = (size_t) std::max(g.ffn, g.merger_hidden);
+        const size_t K0 = (size_t) 3 * g.patch * g.patch;
+        const size_t Np = padded(N);
+        const size_t budget = kScoreElems;
+        out_sp_elems = std::min<size_t>((size_t) g.heads * N * Np, std::max<size_t>(budget, (size_t) g.heads * Np * 64));
+        const size_t R = std::min<size_t>(N, (size_t) kRows);
+        const size_t ctx_elems = std::max({N * D, N * K0, (N / 4) * (size_t) g.out_dim});
+        size_t need = 0;
+        need += align256(N * D * sizeof(float));
+        need += align256(ctx_elems * sizeof(float));
+        need += align256(R * std::max<size_t>(3 * D, F) * sizeof(float));
+        need += align256(R * D * sizeof(uint16_t));
+        need += align256(R * F * sizeof(uint16_t));
+        need += align256(N * D * sizeof(uint16_t));
+        need += align256(N * D * sizeof(uint16_t));
+        need += align256(N * D * sizeof(uint16_t));
+        need += align256(out_sp_elems * sizeof(uint16_t));
+        return need;
     }
     template <class T> bool alloc(T*& p, size_t n, std::string& err, bool weight) {
         void* q = nullptr;
@@ -1183,6 +1326,315 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
         m.fa_longest_ms = 0.0;
     }
 #endif
+    return true;
+}
+
+size_t VitGpu::host_bytes() const { return impl_->total_host_bytes; }
+const VitGeometry& VitGpu::geometry() const { return impl_->g; }
+
+bool VitGpu::load_host_streamed(const Gguf& gg, const VitGeometry& g, int device, std::string& err) {
+    VitGpuImpl& m = *impl_;
+    std::string why;
+    if (!vit_geometry_supported(g, why)) { err = "this tower is not supported: " + why; return false; }
+    m.g = g;
+    m.device = device;
+    m.host_streamed = true;
+    m.bf16_mode = vit_gpu_bf16_mode(std::getenv("STRATA_VIT_BF16_AS_F16"), m.bf16_mode);
+    if (const char* e = std::getenv("STRATA_VIT_Q8_EXPAND")) m.q8_expand = std::atoi(e) != 0;
+    if (const char* e = std::getenv("STRATA_VIT_REF_ROUND")) m.round_out = std::atoi(e) != 0;
+    if (const char* e = std::getenv("STRATA_VIT_ROWS")) { const int v = std::atoi(e); if (v >= 16) m.kRows = v; }
+    if (const char* e = std::getenv("STRATA_VIT_SCORES")) { const int v = std::atoi(e); if (v >= 1) { m.kScoreElems = (size_t) v << 20; m.scores_env = true; } }
+    if (const char* e = std::getenv("STRATA_VIT_NPAD")) { const int v = std::atoi(e); if (v >= 8 && v % 8 == 0) m.n_pad = v; }
+    if (const char* e = std::getenv("STRATA_VIT_QALIGN")) { const int v = std::atoi(e); if (v >= 1) m.q_align = v; }
+
+    m.fixed_blob.clear();
+    m.h_layers.clear();
+    m.max_layer_blob_bytes = 0;
+    m.total_host_bytes = 0;
+    m.q8_scratch_elems = 0;
+
+    // patch embedding (summed temporal taps, float32)
+    {
+        const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
+        if (!t0) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
+        std::vector<float> w0((size_t) t0->nelem()), w1;
+        if (!gg.read_f32(*t0, w0.data(), err)) return false;
+        if (g.patch_taps == 2) {
+            const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
+            w1.resize(w0.size());
+            if (!t1 || !gg.read_f32(*t1, w1.data(), err)) { if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1"; return false; }
+            for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
+        }
+        m.h_patch_w = VitGpuImpl::append_bytes(m.fixed_blob, w0.data(), w0.size() * 4);
+    }
+    if (!m.pack_host_f32(m.fixed_blob, m.h_patch_b, gg, "v.patch_embd.bias", err) ||
+        !m.pack_host_f32(m.fixed_blob, m.h_pos, gg, "v.position_embd.weight", err) ||
+        !m.pack_host_f32(m.fixed_blob, m.h_post_w, gg, "v.post_ln.weight", err) ||
+        !m.pack_host_f32(m.fixed_blob, m.h_post_b, gg, "v.post_ln.bias", err) ||
+        !m.pack_host_matrix(m.fixed_blob, m.h_mm0, gg, "mm.0.weight", err) ||
+        !m.pack_host_f32(m.fixed_blob, m.h_mm0_b, gg, "mm.0.bias", err) ||
+        !m.pack_host_matrix(m.fixed_blob, m.h_mm2, gg, "mm.2.weight", err) ||
+        !m.pack_host_f32(m.fixed_blob, m.h_mm2_b, gg, "mm.2.bias", err))
+        return false;
+    m.total_host_bytes += m.fixed_blob.size();
+
+    m.h_layers.resize((size_t) g.layers);
+    for (int il = 0; il < g.layers; ++il) {
+        auto& hl = m.h_layers[(size_t) il];
+        const std::string p = "v.blk." + std::to_string(il) + ".";
+        if (!m.pack_host_f32(hl.blob, hl.ln1_w, gg, p + "ln1.weight", err) ||
+            !m.pack_host_f32(hl.blob, hl.ln1_b, gg, p + "ln1.bias", err) ||
+            !m.pack_host_f32(hl.blob, hl.ln2_w, gg, p + "ln2.weight", err) ||
+            !m.pack_host_f32(hl.blob, hl.ln2_b, gg, p + "ln2.bias", err) ||
+            !m.pack_host_matrix(hl.blob, hl.qkv, gg, p + "attn_qkv.weight", err) ||
+            !m.pack_host_f32(hl.blob, hl.qkv_b, gg, p + "attn_qkv.bias", err) ||
+            !m.pack_host_matrix(hl.blob, hl.o, gg, p + "attn_out.weight", err) ||
+            !m.pack_host_f32(hl.blob, hl.o_b, gg, p + "attn_out.bias", err) ||
+            !m.pack_host_matrix(hl.blob, hl.up, gg, p + "ffn_up.weight", err) ||
+            !m.pack_host_f32(hl.blob, hl.up_b, gg, p + "ffn_up.bias", err) ||
+            !m.pack_host_matrix(hl.blob, hl.down, gg, p + "ffn_down.weight", err) ||
+            !m.pack_host_f32(hl.blob, hl.down_b, gg, p + "ffn_down.bias", err))
+            return false;
+        if (hl.blob.size() > m.max_layer_blob_bytes) m.max_layer_blob_bytes = hl.blob.size();
+        m.total_host_bytes += hl.blob.size();
+    }
+    if (cudaSetDevice(device) != cudaSuccess) { err = "cannot use GPU for inline vision"; return false; }
+    if (!m.blas && cublasCreate(&m.blas) != CUBLAS_STATUS_SUCCESS) { err = "cannot create inline vision BLAS handle"; return false; }
+    return true;
+}
+
+size_t VitGpu::arena_bytes_needed(int patches) const {
+    const VitGpuImpl& m = *impl_;
+    if (!m.host_streamed) return 0;
+    size_t sp = 0;
+    size_t need = VitGpuImpl::align256(m.fixed_blob.size());
+    need += 2 * VitGpuImpl::align256(m.max_layer_blob_bytes);
+    if (m.q8_scratch_elems > 0) need += VitGpuImpl::align256(m.q8_scratch_elems * sizeof(uint16_t));
+    need += m.work_bytes_for(patches, sp);
+#if !defined(STRATA_VIT_HIP)
+    need += (32u << 20);  // temporary cuBLAS workspace carved out of borrowed arena (0 MiB permanent VRAM)
+#endif
+    return need + (4u << 20);
+}
+
+bool VitGpu::encode_with_arena(const PreparedImage& img, void* arena, size_t arena_bytes,
+                               std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    VitGpuImpl& m = *impl_;
+    const VitGeometry& g = m.g;
+    if (!m.host_streamed || m.h_layers.empty()) { err = "host-streamed tower is not loaded"; return false; }
+    if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) {
+        err = "the picture size is not a multiple of patch * merge";
+        return false;
+    }
+    if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
+    const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
+    const int pw = img.w / P, ph = img.h / P, N = pw * ph, nbx = pw / 2;
+    nx = pw / 2;
+    ny = ph / 2;
+
+    const size_t need = arena_bytes_needed(N);
+    if (arena == nullptr || arena_bytes < need) {
+        err = "vision arena too small (" + std::to_string(arena_bytes >> 20) + " < " + std::to_string(need >> 20) + " MiB)";
+        return false;
+    }
+    if (cudaSetDevice(m.device) != cudaSuccess) { err = "cannot use the GPU"; return false; }
+    if (!m.blas && cublasCreate(&m.blas) != CUBLAS_STATUS_SUCCESS) { err = "cannot create the BLAS handle"; return false; }
+    if (!m.copy_stream) {
+        if (cudaStreamCreateWithFlags(&m.copy_stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&m.ev_copied[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&m.ev_copied[1], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&m.ev_done[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&m.ev_done[1], cudaEventDisableTiming) != cudaSuccess) {
+            err = "cannot create vision copy stream/events";
+            return false;
+        }
+    }
+    // Lazily allocate 2 pinned bounce buffers (~61 MiB total) for full 26.9 GB/s async H2D overlap;
+    // falls back seamlessly to pageable memcpy if host pinning is unavailable.
+    if (m.h_stage[0] == nullptr && m.max_layer_blob_bytes > 0) {
+        const size_t sb = VitGpuImpl::align256(m.max_layer_blob_bytes);
+        if (cudaHostAlloc((void**) &m.h_stage[0], sb, cudaHostAllocDefault) == cudaSuccess &&
+            cudaHostAlloc((void**) &m.h_stage[1], sb, cudaHostAllocDefault) == cudaSuccess) {
+            m.h_stage_bytes = sb;
+        } else {
+            (void) cudaGetLastError();
+            if (m.h_stage[0]) { (void) cudaFreeHost(m.h_stage[0]); m.h_stage[0] = nullptr; }
+            m.h_stage_bytes = 0;
+        }
+    }
+
+    // Bump-allocate everything out of caller's temporary arena (zero cudaMalloc / cudaFree!)
+    uint8_t* base = reinterpret_cast<uint8_t*>(arena);
+    size_t off = 0;
+    auto take = [&](size_t nbytes) -> uint8_t* {
+        off = VitGpuImpl::align256(off);
+        uint8_t* p = base + off;
+        off += nbytes;
+        return p;
+    };
+    uint8_t* d_fixed = take(m.fixed_blob.size());
+    uint8_t* d_layer_slot[2] = {take(m.max_layer_blob_bytes), take(m.max_layer_blob_bytes)};
+    m.d_q8_f16 = m.q8_scratch_elems > 0 ? reinterpret_cast<uint16_t*>(take(m.q8_scratch_elems * sizeof(uint16_t))) : nullptr;
+#if !defined(STRATA_VIT_HIP)
+    uint8_t* d_cublas_ws = take(32u << 20);
+    (void) cublasSetWorkspace(m.blas, d_cublas_ws, 32u << 20);
+    struct CublasWsGuard {
+        cublasHandle_t h;
+        ~CublasWsGuard() { if (h) (void) cublasSetWorkspace(h, nullptr, 0); }
+    } cublas_ws_guard{m.blas};
+#endif
+
+    size_t sp_elems = 0;
+    (void) m.work_bytes_for(N, sp_elems);
+    m.sp_elems = sp_elems;
+    const size_t K0 = (size_t) 3 * P * P;
+    const size_t R = std::min<size_t>((size_t) N, (size_t) m.kRows);
+    const size_t Fmax = (size_t) std::max(F, g.merger_hidden);
+    const size_t ctx_elems = std::max({(size_t) N * D, (size_t) N * K0, (size_t) (N / 4) * (size_t) g.out_dim});
+    m.d_x = reinterpret_cast<float*>(take((size_t) N * D * sizeof(float)));
+    m.d_ctx = reinterpret_cast<float*>(take(ctx_elems * sizeof(float)));
+    m.d_y = reinterpret_cast<float*>(take(R * std::max<size_t>(3 * (size_t) D, Fmax) * sizeof(float)));
+    m.d_a = reinterpret_cast<uint16_t*>(take(R * D * sizeof(uint16_t)));
+    m.d_f16 = reinterpret_cast<uint16_t*>(take(R * Fmax * sizeof(uint16_t)));
+    m.d_q16 = reinterpret_cast<uint16_t*>(take((size_t) N * D * sizeof(uint16_t)));
+    m.d_k16 = reinterpret_cast<uint16_t*>(take((size_t) N * D * sizeof(uint16_t)));
+    m.d_v16 = reinterpret_cast<uint16_t*>(take((size_t) N * D * sizeof(uint16_t)));
+    m.d_S = reinterpret_cast<uint16_t*>(take(sp_elems * sizeof(uint16_t)));
+    m.d_out = m.d_ctx;
+
+    // Bind fixed pointers into arena
+    m.patch_w = reinterpret_cast<float*>(d_fixed + m.h_patch_w);
+    m.patch_b = reinterpret_cast<float*>(d_fixed + m.h_patch_b);
+    m.pos = reinterpret_cast<float*>(d_fixed + m.h_pos);
+    m.post_w = reinterpret_cast<float*>(d_fixed + m.h_post_w);
+    m.post_b = reinterpret_cast<float*>(d_fixed + m.h_post_b);
+    m.mm0_b = reinterpret_cast<float*>(d_fixed + m.h_mm0_b);
+    m.mm2_b = reinterpret_cast<float*>(d_fixed + m.h_mm2_b);
+    m.mm0 = VitGpuImpl::bind_mat(d_fixed, m.h_mm0);
+    m.mm2 = VitGpuImpl::bind_mat(d_fixed, m.h_mm2);
+
+    auto sync_err = [&](const char* what) {
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { err = std::string(what) + ": " + cudaGetErrorString(e); return false; }
+        return true;
+    };
+
+    // Upload fixed tensors (sync or stream 0) and kick off layer 0 async H2D immediately!
+    if (cudaMemcpyAsync(d_fixed, m.fixed_blob.data(), m.fixed_blob.size(), cudaMemcpyHostToDevice, 0) != cudaSuccess) {
+        err = "vision fixed weight upload failed";
+        return false;
+    }
+    auto kick_layer = [&](int il, int slot) -> bool {
+        const auto& hl = m.h_layers[(size_t) il];
+        const void* src = hl.blob.data();
+        if (m.h_stage[slot] != nullptr) {
+            std::memcpy(m.h_stage[slot], hl.blob.data(), hl.blob.size());
+            src = m.h_stage[slot];
+        }
+        if (cudaMemcpyAsync(d_layer_slot[slot], src, hl.blob.size(), cudaMemcpyHostToDevice, m.copy_stream) != cudaSuccess ||
+            cudaEventRecord(m.ev_copied[slot], m.copy_stream) != cudaSuccess) {
+            err = "vision layer async H2D failed";
+            return false;
+        }
+        return true;
+    };
+    if (!kick_layer(0, 0)) return false;
+
+    // Build patch matrix on host while layer 0 streams over PCIe!
+    {
+        std::vector<float> pm((size_t) N * K0);
+        const size_t plane = (size_t) img.w * img.h;
+        for (int t = 0; t < N; ++t) {
+            const int b = t / 4, r = t % 4, py = 2 * (b / nbx) + r / 2, px = 2 * (b % nbx) + r % 2;
+            float* a = &pm[(size_t) t * K0];
+            for (int c = 0; c < 3; ++c)
+                for (int ky = 0; ky < P; ++ky)
+                    std::memcpy(a + (size_t) c * P * P + (size_t) ky * P,
+                                &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P],
+                                (size_t) P * sizeof(float));
+        }
+        if (cudaMemcpy(m.d_ctx, pm.data(), pm.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "GPU patch copy failed";
+            return false;
+        }
+    }
+    DevW pw_w;
+    pw_w.p = m.patch_w; pw_w.kind = K_F32; pw_w.rows = D; pw_w.cols = (int) K0;
+    if (!m.gemm(pw_w, m.d_ctx, N, m.d_x, CUDA_R_32F, err)) return false;
+    k_patch_post<<<N, 256>>>(m.d_x, m.patch_b, m.pos, g.pos_grid, pw, ph, nbx, D);
+    if (!sync_err("patch embedding")) return false;
+
+    const float theta_scale = powf(g.rope_theta, -2.0f / (float) (HD / 2));
+    const float kq_scale = 1.0f / sqrtf((float) HD);
+    const int Ri = m.kRows;
+    uint16_t* const a16 = m.d_a;
+    const int n_layers = (int) m.h_layers.size();
+
+    for (int il = 0; il < n_layers; ++il) {
+        const int cur = il & 1, nxt = (il + 1) & 1;
+        if (cudaStreamWaitEvent(0, m.ev_copied[cur], 0) != cudaSuccess) { err = "vision wait copy"; return false; }
+        // Prefetch next layer into alternate ping-pong slot while compute runs on stream 0
+        if (il + 1 < n_layers) {
+            if (il >= 1) {
+                // Ensure stream 0 finished using slot `nxt` (from layer il-1) before overwriting host bounce + device slot
+                if (cudaEventSynchronize(m.ev_done[nxt]) != cudaSuccess) { err = "vision sync done"; return false; }
+            }
+            if (!kick_layer(il + 1, nxt)) return false;
+        }
+        const DevLayer L = VitGpuImpl::bind_layer(d_layer_slot[cur], m.h_layers[(size_t) il]);
+        for (int r0 = 0; r0 < N; r0 += Ri) {
+            const int rcnt = std::min(Ri, N - r0);
+            k_layernorm<<<rcnt, 256>>>(m.d_x + (size_t) r0 * D, L.ln1_w, L.ln1_b, g.eps, D, a16, (int) L.qkv.kind);
+            if (!m.gemm(L.qkv, a16, rcnt, m.d_y, VitGpuImpl::dtype(L.qkv.kind), err)) return false;
+            k_qkv_rope<<<rcnt, 256>>>(m.d_y, L.qkv_b, r0, nbx, H, HD, theta_scale, kq_scale, m.d_q16, m.d_k16, m.d_v16);
+        }
+        const int Np = (int) m.padded((size_t) N);
+        int QC = (int) std::max<size_t>(1, std::min<size_t>((size_t) N, m.sp_elems / ((size_t) H * Np)));
+        const int qa = m.align_for((size_t) N);
+        if (qa > 1 && QC < N && QC >= qa) QC -= QC % qa;
+        for (int q0 = 0; q0 < N; q0 += QC) {
+            const int qc = std::min(QC, N - q0);
+            if (!m.bgemm(true, false, N, qc, HD, m.d_k16, CUDA_R_16F, D, HD, m.d_q16 + (size_t) q0 * D, CUDA_R_16F, D, HD,
+                         m.d_S, CUDA_R_16F, Np, (long long) qc * Np, H, err))
+                return false;
+            if (N <= kSoftmaxThreads * kSoftmaxPer) softmax_rows(m.d_S, N, Np, H * qc);
+            else k_softmax_rows_long<<<H * qc, kSoftmaxThreads>>>(m.d_S, N, Np);
+            if (!m.bgemm(false, false, HD, qc, N, m.d_v16, CUDA_R_16F, D, HD, m.d_S, CUDA_R_16F, Np, (long long) qc * Np,
+                         m.d_ctx + (size_t) q0 * D, CUDA_R_32F, D, HD, H, err))
+                return false;
+        }
+        for (int r0 = 0; r0 < N; r0 += Ri) {
+            const int rcnt = std::min(Ri, N - r0);
+            k_cast<<<VitGpuImpl::blocks_for((size_t) rcnt * D), 256>>>(m.d_ctx + (size_t) r0 * D, (size_t) rcnt * D, a16, (int) L.o.kind);
+            if (!m.gemm(L.o, a16, rcnt, m.d_y, VitGpuImpl::dtype(L.o.kind), err)) return false;
+            k_add_bias_res<<<rcnt, 256>>>(m.d_x + (size_t) r0 * D, m.d_y, L.o_b, D);
+        }
+        for (int r0 = 0; r0 < N; r0 += Ri) {
+            const int rcnt = std::min(Ri, N - r0);
+            k_layernorm<<<rcnt, 256>>>(m.d_x + (size_t) r0 * D, L.ln2_w, L.ln2_b, g.eps, D, a16, (int) L.up.kind);
+            if (!m.gemm(L.up, a16, rcnt, m.d_y, VitGpuImpl::dtype(L.up.kind), err)) return false;
+            k_bias_gelu_cast<<<rcnt, 256>>>(m.d_y, L.up_b, F, m.d_f16, (int) L.down.kind);
+            if (!m.gemm(L.down, m.d_f16, rcnt, m.d_y, VitGpuImpl::dtype(L.down.kind), err)) return false;
+            k_add_bias_res<<<rcnt, 256>>>(m.d_x + (size_t) r0 * D, m.d_y, L.down_b, D);
+        }
+        if (cudaEventRecord(m.ev_done[cur], 0) != cudaSuccess) { err = "vision record done"; return false; }
+    }
+    if (!sync_err("the layers")) return false;
+    const int M = N / 4, RM = std::max(1, Ri / 4);
+    for (int r0 = 0; r0 < M; r0 += RM) {
+        const int rcnt = std::min(RM, M - r0);
+        k_layernorm<<<rcnt * 4, 256>>>(m.d_x + (size_t) r0 * 4 * D, m.post_w, m.post_b, g.eps, D, a16, (int) m.mm0.kind);
+        if (!m.gemm(m.mm0, a16, rcnt, m.d_y, VitGpuImpl::dtype(m.mm0.kind), err)) return false;
+        k_bias_gelu_cast<<<rcnt, 256>>>(m.d_y, m.mm0_b, g.merger_hidden, m.d_f16, (int) m.mm2.kind);
+        if (!m.gemm(m.mm2, m.d_f16, rcnt, m.d_out + (size_t) r0 * g.out_dim, VitGpuImpl::dtype(m.mm2.kind), err)) return false;
+        k_add_bias<<<rcnt, 256>>>(m.d_out + (size_t) r0 * g.out_dim, m.mm2_b, g.out_dim);
+    }
+    if (!sync_err("the projector")) return false;
+    rows.resize((size_t) M * g.out_dim);
+    if (cudaMemcpy(rows.data(), m.d_out, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
     return true;
 }
 

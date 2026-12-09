@@ -1503,6 +1503,27 @@ class StrataEngine:
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
 
+    def encode_image(self, img_path: str, out_path: str, timeout: float = 120.0) -> str:
+        """Send inline vision `ENC <img_path> <out_path>` to `strata --serve --mmproj ...`."""
+        with self._exclusive_control():
+            if not self.alive():
+                raise EngineDied("the engine is not running")
+            self.proc.stdin.write(f"ENC {img_path} {out_path}\n")
+            self.proc.stdin.flush()
+            deadline = time.time() + timeout
+            while True:
+                try:
+                    line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+                except queue.Empty:
+                    raise EngineDied("the engine did not answer the ENC command") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("OK ") or line.startswith("ERR"):
+                    return line
+                if time.time() > deadline:
+                    raise EngineDied("the engine did not answer the ENC command")
+
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
         (sFNX) and Hy4-Flash (`strata-hy4`) refuse the key (GEN: unknown/unsupported key pen_from): it is not sent."""
@@ -3856,6 +3877,73 @@ class Vision:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
+class InlineVision(Vision):
+    """Host-streamed GPU vision running inline inside `strata --serve --mmproj ...`:
+    0 MiB permanent VRAM, no separate CUDA context or subprocess; borrows ExpertCache tail during ENC."""
+
+    def __init__(self, engine, cfg: dict):
+        self.engine = engine
+        self.dir = self.work_dir()
+        self.on_cpu = False
+        self.cpu_only = False
+        self.cpu_note = None
+        self.reader = "own-inline"
+        self.proc = None
+        self.stopped = False
+        self.lock = threading.RLock()
+        self.cache: dict[str, tuple[Path, int]] = {}
+        self.cache_batches = 0
+        self.max_tokens = self.token_limit({**cfg, "gpu": True})
+        self.elastic = False
+        self.elastic_mib = 0
+        self.elastic_idle_s = 0.0
+
+    def alive(self) -> bool:
+        return hasattr(self.engine, "alive") and self.engine.alive()
+
+    def restart(self):
+        pass
+
+    def unload(self):
+        pass
+
+    def close(self):
+        self.stopped = True
+
+    def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
+        data = self.normalize(source if isinstance(source, bytes) else self.load(source))
+        key = hashlib.sha256(data).hexdigest()[:32]
+        with self.lock:
+            self._ensure_dir()
+            if key in self.cache and self.cache[key][0].exists():
+                self.cache[key] = self.cache.pop(key)
+                return self.cache[key]
+            img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
+            img.write_bytes(data)
+            try:
+                line = self.engine.encode_image(str(img), str(out), timeout=VISION_ENCODE_S).strip()
+                if line.startswith("ERR cannot read the image"):
+                    converted = self.normalize(data, force=True)
+                    if converted != data:
+                        img.write_bytes(converted)
+                        line = self.engine.encode_image(str(img), str(out), timeout=VISION_ENCODE_S).strip()
+            finally:
+                img.unlink(missing_ok=True)
+            if not line.startswith("OK"):
+                raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                    "inline vision encoder failed"))
+            self.cache[key] = (out, int(line.split()[1]))
+            self.warn_if_over_limit(self.cache[key][1])
+            if not self.cache_batches:
+                held = {str(p) for p in keep} | {str(out)}
+                for old in list(self.cache):
+                    if len(self.cache) <= 64:
+                        break
+                    if str(self.cache[old][0]) not in held:
+                        self.cache.pop(old)[0].unlink(missing_ok=True)
+            return self.cache[key]
+
+
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
     the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
@@ -4105,7 +4193,16 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # hand) advertised images and then refused every picture ("this engine was started without --vision").  The section
     # says images are wanted: start the engine with them, and keep the encoder's VRAM free as setup does for a GPU encoder
     # (only when the config has no reserve of its own).
-    if isinstance(cfg.get("vision"), dict) and "--vision" not in args:
+    if isinstance(cfg.get("vision"), dict) and cfg["vision"].get("inline") is True:
+        mmproj = cfg["vision"].get("mmproj")
+        if mmproj and "--mmproj" not in args:
+            abs_mm = mmproj if os.path.isabs(mmproj) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", mmproj))
+            args += ["--mmproj", abs_mm]
+        if cfg["vision"].get("max_tokens") is not None and "--vision-max-tokens" not in args:
+            args += ["--vision-max-tokens", str(int(cfg["vision"]["max_tokens"]))]
+        if cfg["vision"].get("min_tokens") and "--vision-min-tokens" not in args:
+            args += ["--vision-min-tokens", str(int(cfg["vision"]["min_tokens"]))]
+    elif isinstance(cfg.get("vision"), dict) and "--vision" not in args:
         args.append("--vision")
         note = "added --vision"
         if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args:
@@ -9662,7 +9759,7 @@ def vision_on_demand_by_default(cfg: dict) -> bool:
     """True when this config's GPU reader should start on demand without the config saying so: a GPU reader (vision.gpu) of the NVIDIA
     kind (or AMD's, with its CPU reader) on one GPU, no batch slots, no --kv-grow, no helper caches, and nothing in the vision section that says otherwise.  Not Intel or a Mac (not measured there), not a reader pinned to another card (vision.cuda_device)."""
     vis = cfg.get("vision")
-    if not VISION_ON_DEMAND_BY_DEFAULT or not isinstance(vis, dict) or vis.get("gpu") is not True or "elastic" in vis:
+    if not VISION_ON_DEMAND_BY_DEFAULT or not isinstance(vis, dict) or vis.get("inline") is True or vis.get("gpu") is not True or "elastic" in vis:
         return False
     if vis.get("cuda_device") is not None or sys.platform == "darwin":
         return False
@@ -10147,7 +10244,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         lazy = a.lazy or cfg.get("lazy_load") is True
         for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
             print(line, flush=True)
-        if cfg.get("vision"):
+        inline_vision_cfg = cfg.get("vision") if isinstance(cfg.get("vision"), dict) and cfg["vision"].get("inline") is True else None
+        if cfg.get("vision") and inline_vision_cfg is None:
             elastic = cfg["vision"].get("elastic") is True
             print("the vision encoder starts with the first picture (elastic) ..." if elastic else
                   "loading the vision encoder ..." if not lazy else
@@ -10239,6 +10337,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         else:
             engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
+        if inline_vision_cfg is not None:
+            vision = InlineVision(engine, inline_vision_cfg)
+            print("[strata] inline host-streamed GPU vision active (0 MiB permanent VRAM)", flush=True)
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
                                  linux_desktop()) if not groups and not split else None
