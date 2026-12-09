@@ -195,6 +195,9 @@ private:
     cudaStream_t cs_ = nullptr;
     std::vector<Tensor> tensors_;
     uint8_t* blob_ = nullptr;
+    uint8_t* cb_host_ = nullptr;    ///< STRATA_DF2_HOST_CB=1: mapped pinned host RAM for selector codebooks
+    uint8_t* cb_dev_ = nullptr;     ///< device alias of cb_host_
+    uint64_t cb_pred_off_ = 0, cb_succ_off_ = 0;
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
     float* landing_ = nullptr;
     float* dpend_ = nullptr;        ///< pinned host: deferred taps, row = position % kRing2048

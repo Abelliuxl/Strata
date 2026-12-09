@@ -55,7 +55,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_logq_) cudaFreeHost(h_logq_);
     if (h_logd_) cudaFreeHost(h_logd_);
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
-    if (!blob_shared_) fr(blob_);
+    if (!blob_shared_) { fr(blob_); if (cb_host_) cudaFreeHost(cb_host_); }
     fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
@@ -316,22 +316,55 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = e.what();
         return false;
     }
-    if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
-    vram_ += total;
+    const bool host_cb = [] { const char* e = std::getenv("STRATA_DF2_HOST_CB"); return e != nullptr && e[0] == '1'; }();
+    std::vector<uint64_t> file_offs(tensors_.size());
+    uint64_t dev_total = 0, cb_total = 0;
+    for (size_t i = 0; i < tensors_.size(); ++i) {
+        file_offs[i] = tensors_[i].off;
+        const bool is_cb = host_cb && tensors_[i].name.find("_codebook") != std::string::npos;
+        if (is_cb) {
+            cb_total = (cb_total + 255u) & ~255ull;
+            if (tensors_[i].name.find("predecessor_codebook") != std::string::npos) cb_pred_off_ = cb_total;
+            else cb_succ_off_ = cb_total;
+            cb_total += tensors_[i].bytes;
+        } else {
+            dev_total = (dev_total + 255u) & ~255ull;
+            tensors_[i].off = dev_total;
+            dev_total += tensors_[i].bytes;
+        }
+    }
+    if (!host_cb) {
+        for (size_t i = 0; i < tensors_.size(); ++i) tensors_[i].off = file_offs[i];
+        dev_total = total;
+    }
+    if (cudaMalloc((void**) &blob_, dev_total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(dev_total >> 20) + " MiB)"; return false; }
+    vram_ += dev_total;
+    if (host_cb && cb_total > 0) {
+        if (!mapped(cb_total, (void**) &cb_host_, (void**) &cb_dev_)) {
+            err = "dflash2: cannot pin host memory for selector codebooks (" + std::to_string(cb_total >> 20) + " MiB)";
+            return false;
+        }
+        std::fprintf(stderr, "strata dflash2: STRATA_DF2_HOST_CB=1: selector codebooks in mapped host RAM (%.1f MiB saved from VRAM)\n", (double) cb_total / 1048576.0);
+    }
     uint64_t max_bytes = 0;
     for (const Tensor& t : tensors_) max_bytes = std::max(max_bytes, t.bytes);
     std::vector<uint8_t> stage(max_bytes);
     uint8_t* tmp = nullptr;
     if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
     struct TmpFree { uint8_t* p; ~TmpFree() { cudaFree(p); } } tmp_free{tmp};
-    for (const Tensor& t : tensors_) {
+    for (size_t ti = 0; ti < tensors_.size(); ++ti) {
+        const Tensor& t = tensors_[ti];
 #if defined(_WIN32)
-        _fseeki64(f, data_off + (long long) t.off, SEEK_SET);
+        _fseeki64(f, data_off + (long long) file_offs[ti], SEEK_SET);
 #else
-        fseeko(f, data_off + (off_t) t.off, SEEK_SET);
+        fseeko(f, data_off + (off_t) file_offs[ti], SEEK_SET);
 #endif
         if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
-        if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)
+        const bool is_cb = host_cb && t.name.find("_codebook") != std::string::npos;
+        if (is_cb) {
+            const uint64_t dst_off = t.name.find("predecessor_codebook") != std::string::npos ? cb_pred_off_ : cb_succ_off_;
+            std::memcpy(cb_host_ + dst_off, stage.data(), t.bytes);
+        } else if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)
             if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
             kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
@@ -731,9 +764,10 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             cudaEventRecord(ev_hs_[0], cs);
             cudaStreamWaitEvent(cs2_, ev_hs_[0], 0);
         }
+        const uint16_t* pred_ptr = cb_dev_ ? reinterpret_cast<const uint16_t*>(cb_dev_ + cb_pred_off_) : reinterpret_cast<const uint16_t*>(blob_ + pred_t.off);
+        const uint16_t* succ_ptr = cb_dev_ ? reinterpret_cast<const uint16_t*>(cb_dev_ + cb_succ_off_) : reinterpret_cast<const uint16_t*>(blob_ + succ_t.off);
         df2_select(hsel_, topval_, toptok_,
-                   reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                   reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                   pred_ptr, succ_ptr,
                    rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs, cb_q4,
                    reinterpret_cast<float*>(topscratch_));
         if (tree_mode_) {
@@ -745,8 +779,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                                      tree_fork ? fn_ : reinterpret_cast<float*>(topscratch_));
             }
             df2_select_tree(hsel_, topval_, toptok_,
-                            reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                            reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                            pred_ptr, succ_ptr,
                             rank_, ndraft_, d_meta_ + 16,
                             out_tok_ + 32, out_tok_ + 40, out_tok_ + 48,
                             reinterpret_cast<uint32_t*>(out_tok_ + 56),
