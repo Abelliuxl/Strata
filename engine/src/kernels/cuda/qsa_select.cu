@@ -2,6 +2,8 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include "strata/core/nv8211.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/halo_env.hpp"
@@ -434,10 +436,27 @@ union SmemTcV2F16 {
     float red[IDX_HEADS][TCF_QT][TCF_NB + 8];  // 20,480 B (epilogue: stride 40, 0-way STS.64)
 };
 
+__device__ __forceinline__ uint2 fp8x4_to_h2x2(uint32_t w) {
+    const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w & 0xFFFFu), __NV_E4M3);
+    const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w >> 16), __NV_E4M3);
+    uint32_t p0, p1;
+    memcpy(&p0, &h0, 4);
+    memcpy(&p1, &h1, 4);
+    return make_uint2(p0, p1);
+}
+
+__device__ __forceinline__ float4 fp8x4_to_f4(uint32_t w) {
+    const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w & 0xFFFFu), __NV_E4M3);
+    const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w >> 16), __NV_E4M3);
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
 // Opt-in FP16/BF16 Tensor Core block scorer (STRATA_SELECT_F16=1 FP16 / =2 BF16, sm_80+):
 // 2x TC throughput (m16n8k16 vs m16n8k8 TF32) + 2x larger query tile (TCF_QT=32 -> 2x fewer pooled loads),
 // 20.5 KB SMEM -> 4 blocks/SM, STACK:0.
-template <bool USE_BF16>
+template <bool USE_BF16, bool FP8_KEYS = false>
 __global__ void __launch_bounds__(128, 3)
 block_scores_tc_v2_f16_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
                               const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks, int64_t reach,
@@ -485,10 +504,21 @@ block_scores_tc_v2_f16_kernel(const float* __restrict__ pooled, const float* __r
 #pragma unroll 1
         for (int i = t; i < TCF_NB * (IDX_DIM / 4); i += 128) {
             const int r = i >> 5, c = i & 31;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (b0 + r < b_lim) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
-            const uint32_t p0 = pack_f16x2<USE_BF16>(v.x, v.y);
-            const uint32_t p1 = pack_f16x2<USE_BF16>(v.z, v.w);
+            uint32_t p0 = 0, p1 = 0;
+            if constexpr (FP8_KEYS) {
+                if (b0 + r < b_lim) {
+                    const uint32_t raw4 = reinterpret_cast<const uint32_t*>(
+                        reinterpret_cast<const uint8_t*>(pooled) + (b0 + r) * IDX_DIM)[c];
+                    const uint2 h = fp8x4_to_h2x2(raw4);
+                    p0 = h.x;
+                    p1 = h.y;
+                }
+            } else {
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (b0 + r < b_lim) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
+                p0 = pack_f16x2<USE_BF16>(v.x, v.y);
+                p1 = pack_f16x2<USE_BF16>(v.z, v.w);
+            }
             const int col_swz = (2 * c) ^ ((r & 7) << 2);
             *reinterpret_cast<uint2*>(&U.sK[r][col_swz]) = make_uint2(p0, p1);
         }
@@ -2015,6 +2045,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
 // qsa_block_scores takes it for every call without an active-block count and at most MQ queries: the captured decode
 // window, the uncaptured decode, and prefill's pooled16 call.
 constexpr int MQ = 8;
+template <bool FP8_KEYS = false>
 __device__ __forceinline__ void block_scores_multi_body(const float* __restrict__ pooled,
                                                         const float* __restrict__ dead,
                                                         const float* __restrict__ q_idx,
@@ -2045,14 +2076,28 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
         // srow.n > 0: each query reads its own sequence's keys; else one set of keys for every query
         const bool own = srow.n > 0;
-        const float4 kp = own ? float4{} : *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+        float4 kp = float4{};
+        if (!own) {
+            if constexpr (FP8_KEYS) {
+                kp = fp8x4_to_f4(*reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(pooled) + b * IDX_DIM + lane * 4));
+            } else {
+                kp = *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+            }
+        }
         const float4 kd = own ? float4{} : *reinterpret_cast<const float4*>(dead + lane * 4);
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
             if (b > n_bid) continue;
-            const float4 k4 = !own ? ((b == n_bid) ? kd : kp)
-                            : (b == n_bid) ? *reinterpret_cast<const float4*>(srow.dead[qi] + lane * 4)
-                                           : *reinterpret_cast<const float4*>(srow.pooled[qi] + b * IDX_DIM + lane * 4);
+            float4 k4;
+            if (!own) {
+                k4 = (b == n_bid) ? kd : kp;
+            } else if (b == n_bid) {
+                k4 = *reinterpret_cast<const float4*>(srow.dead[qi] + lane * 4);
+            } else if constexpr (FP8_KEYS) {
+                k4 = fp8x4_to_f4(*reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(srow.pooled[qi]) + b * IDX_DIM + lane * 4));
+            } else {
+                k4 = *reinterpret_cast<const float4*>(srow.pooled[qi] + b * IDX_DIM + lane * 4);
+            }
             const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
             float score = 0.0f;
 #pragma unroll
@@ -2077,7 +2122,16 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
                                                                               const int32_t* __restrict__ steps, int nq,
                                                                               int64_t max_blocks, float* __restrict__ out,
                                                                               bool early_exit, QsaScoreRows srow = {}) {
-    block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
+    block_scores_multi_body<false>(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
+}
+
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_fp8_kernel(const float* __restrict__ pooled,
+                                                                                  const float* __restrict__ dead,
+                                                                                  const float* __restrict__ q_idx,
+                                                                                  const int32_t* __restrict__ steps, int nq,
+                                                                                  int64_t max_blocks, float* __restrict__ out,
+                                                                                  bool early_exit, QsaScoreRows srow = {}) {
+    block_scores_multi_body<true>(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
 }
 
 // Wide decode windows (nq = 9..64, no active_blocks): tile block_scores_multi_body across blockIdx.y in groups of MQ.
@@ -3269,6 +3323,18 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         std::fprintf(stderr, "qsa_block_scores: unsupported indexer geometry\n");
         std::exit(1);
     }
+    if (qsa_idx_fp8_enabled()) {
+        if (nq <= MQ) {
+            block_scores_multi_fp8_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+                pooled, dead, q_idx, steps, (int) nq, max_blocks, scores, scores_early_exit());
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores fp8: %s\n", cudaGetErrorString(e)); std::exit(1); }
+            return;
+        }
+        if (qsa_block_scores_tc(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks)) return;
+        std::fprintf(stderr, "qsa_block_scores fp8: unsupported nq=%lld\n", (long long) nq);
+        std::exit(1);
+    }
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
     if (scores_multi_on() && nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
         // QSAROWS: STRATA_QSA_ROWS=1 (exactly) takes block_scores_rows_kernel for calls of up to 4 queries - the same bits
@@ -3516,6 +3582,25 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         }
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+    if (qsa_idx_fp8_enabled()) {
+        const int64_t per_f16 = (int64_t) TCF_NB * TCF_ITER;
+        const int64_t btiles_f16 = (reach + per_f16 - 1) / per_f16;
+        if (btiles_f16 <= 65535 && (nq + TCF_QT - 1) / TCF_QT <= 65535) {
+            static std::atomic<bool> carve_fp8[64];
+            if (!carve_fp8[dev].load(std::memory_order_acquire)) {
+                cudaFuncSetAttribute(block_scores_tc_v2_f16_kernel<false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaGetLastError();
+                carve_fp8[dev].store(true, std::memory_order_release);
+            }
+            const dim3 grid((unsigned) ((nq + TCF_QT - 1) / TCF_QT), (unsigned) btiles_f16);
+            block_scores_tc_v2_f16_kernel<false, true><<<grid, 128, 0, (cudaStream_t) stream>>>(
+                pooled, q_idx, steps, nq, max_blocks, reach, scores);
+            block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc (fp8): %s\n", cudaGetErrorString(e)); std::exit(1); }
+            return true;
+        }
+    }
     // STRATA_SELECT_TC_V2 (#8211's scorer, claimed bitwise the TF32 kernel's): the user's 0 / 1 wins; unset, a card of the #8211 table
     // (strata/core/nv8211.hpp: STRATA_NV8211=0 or the architecture's STRATA_SM*_PERF=0 give the released block_scores_tc_kernel back)
     static const int tc_v2_env = [] {

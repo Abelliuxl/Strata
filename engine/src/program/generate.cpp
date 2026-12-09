@@ -83,6 +83,12 @@
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/quant/nvfp4_recipe.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#ifdef STRATA_INLINE_VISION
+#include "gguf_lite.h"
+#include "image_prep.h"
+#include "vit_geometry.h"
+#include "vit_gpu.h"
+#endif
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/cpu/card_node.hpp"
@@ -1106,6 +1112,10 @@ struct Options {
     bool serve = false;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
+    /// Inline host-streamed GPU vision encoder (--mmproj PATH): 0 MiB permanent VRAM, borrows ExpertCache tail during ENC.
+    std::string mmproj;
+    int vision_max_tokens = 4096;
+    int vision_min_tokens = 0;
     int adapt_swaps = 96;
     bool adapt_swaps_given = false;
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole
@@ -1338,6 +1348,9 @@ void usage() {
                  "  --shared-late        A/B: shared expert after the CPU pool (default: overlapped with it)\n"
                  "  --keep-canonical     A/B: also load canonical copies of natively served tensors (more VRAM)\n"
                  "  --vision             --serve takes images too (GENI requests; embeddings from strata-vision)\n"
+                 "  --mmproj PATH        --serve inline host-streamed GPU vision (ENC + GENI; 0 MiB permanent VRAM)\n"
+                 "  --vision-max-tokens N  inline vision max image tokens per picture (default 4096; 0 = model default)\n"
+                 "  --vision-min-tokens N  inline vision min image tokens per picture (default 0)\n"
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default: sized from the free RAM, up to 8192; 0 = off)\n"
@@ -4274,6 +4287,9 @@ int main(int argc, char** argv) {
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
         else if (a == "--serve") { o.serve = true; strata::core::set_serve_error_line(true); }   // #6054: a check that fails ends at once, with an ERR line
         else if (a == "--vision") o.vision = true;
+        else if (a == "--mmproj") { o.mmproj = next("--mmproj"); o.vision = true; }
+        else if (a == "--vision-max-tokens") o.vision_max_tokens = std::max(0, std::atoi(next("--vision-max-tokens")));
+        else if (a == "--vision-min-tokens") o.vision_min_tokens = std::max(0, std::atoi(next("--vision-min-tokens")));
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
 #if defined(STRATA_GPU_METAL)  // loop-metal
@@ -6629,6 +6645,39 @@ int main(int argc, char** argv) {
         }
         strata::kernels::mrope_table_set(d_mrope);
     }
+#ifdef STRATA_INLINE_VISION
+    std::unique_ptr<strata_vit::VitGpu> inline_vit;
+    if (!o.mmproj.empty()) {
+        const auto vt0 = std::chrono::steady_clock::now();
+        strata_vit::Gguf vgg;
+        strata_vit::VitGeometry vgeo;
+        std::string verr;
+        if (!vgg.open(o.mmproj, verr) || !strata_vit::vit_geometry_from_gguf(vgg, vgeo, verr) ||
+            !strata_vit::vit_geometry_supported(vgeo, verr)) {
+            std::fprintf(stderr, "strata generate: --mmproj %s failed: %s\n", o.mmproj.c_str(), verr.c_str());
+            return 1;
+        }
+        if (vgeo.out_dim != (int) g.n_embd) {
+            std::fprintf(stderr, "strata generate: --mmproj out_dim %d != model n_embd %lld\n",
+                         vgeo.out_dim, (long long) g.n_embd);
+            return 1;
+        }
+        inline_vit = std::make_unique<strata_vit::VitGpu>();
+        if (!inline_vit->load_host_streamed(vgg, vgeo, 0, verr)) {
+            std::fprintf(stderr, "strata generate: --mmproj load_host_streamed failed: %s\n", verr.c_str());
+            return 1;
+        }
+        const double vsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - vt0).count();
+        std::fprintf(stderr, "strata generate: inline vision (%s, %d layers, width %d) loaded to host RAM (%.1f MiB, 0 MiB VRAM) in %.2f s\n",
+                     vgeo.projector.c_str(), vgeo.layers, vgeo.width,
+                     (double) inline_vit->host_bytes() / 1048576.0, vsec);
+    }
+#else
+    if (!o.mmproj.empty()) {
+        std::fprintf(stderr, "strata generate: --mmproj requires a CUDA build with STRATA_INLINE_VISION\n");
+        return 2;
+    }
+#endif
     strata::kernels::ple_set_native_postops(o.native_ple_postops);
     // before session_init: every graph captured from here on has the vector's kernels where it applies
     std::string cvec_summary = "0";
@@ -8395,11 +8444,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
-        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
-            std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                 "%.2f GiB of pinned RAM\n",
-                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                         (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+            if (strata::kernels::kv_cold_ram_enabled()) {
+                std::fprintf(stderr, "strata generate: KV streaming (STRATA_KV_COLD=ram): %lld of %lld cells per QSA layer in VRAM, "
+                                     "%.2f GiB unpinned swappable cold RAM (%.1f MiB pinned staging)\n",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context, (double) strata::core::qsa_kv_cold_bytes() / 1073741824.0,
+                             (double) strata::kernels::kv_cold_pinned_bytes() / 1048576.0);
+            } else {
+                std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+                                     "%.2f GiB of pinned RAM\n",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+            }
+        }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt
@@ -9741,7 +9799,9 @@ int main(int argc, char** argv) {
     // The picture reader's room in the resident RAM mode (strata/core/reader_room.hpp): there the cache refuses the server's VRAM
     // command, so an on-demand reader keeps its room in the reserve, as before the reader went on demand.  Decided here, once, before
     // the cache is sized; the mode is not entered later.
-    if (const int keep = strata::core::reader_room_reserve_mib(o.vram_reserve_mib, o.vision, o.vram_elastic && o.serve,
+    // External strata-vision needs room in the reserve; inline host-streamed --mmproj uses 0 MiB permanent VRAM.
+    const bool external_vision = o.vision && o.mmproj.empty();
+    if (const int keep = strata::core::reader_room_reserve_mib(o.vram_reserve_mib, external_vision, o.vram_elastic && o.serve,
                                                                o.resident_cpu_experts);
         keep != o.vram_reserve_mib) {
         std::fprintf(stderr, "strata generate: the resident RAM mode cannot resize the expert cache, so the picture reader's %d MiB "
@@ -9864,7 +9924,7 @@ int main(int argc, char** argv) {
                 wddm_discrete = strata::core::is_wddm_discrete(true, wp.integrated != 0, tcc);
                 if (wddm_discrete && tb_w > 0) {
                     const int w_res = strata::core::wddm_effective_reserve_mib(
-                        true, o.vram_reserve_given, o.vision, o.vram_reserve_mib, (uint64_t) tb_w,
+                        true, o.vram_reserve_given, external_vision, o.vram_reserve_mib, (uint64_t) tb_w,
                         std::getenv("STRATA_WDDM_VRAM_FLOOR"));
                     if (w_res > o.vram_reserve_mib) {
                         std::fprintf(stderr, "strata generate: Windows WDDM (%.1f GiB): keeping %d MiB VRAM reserve (was %d MiB) "
@@ -9939,7 +9999,7 @@ int main(int argc, char** argv) {
         }
         // Track 6A (v0.2.20): lower automatic non-vision reserve on Linux/TCC discrete <= 12.5 GiB GPUs to recover
         // ExpertCache slots. On Windows WDDM discrete GPUs, keep the WDDM free-VRAM safety floor (#6128/#5915).
-        if (!wddm_discrete && !o.vram_reserve_given && !o.vision && spill_discrete_gpu()) {
+        if (!wddm_discrete && !o.vram_reserve_given && !external_vision && spill_discrete_gpu()) {
             size_t fb_lv = 0, tb_lv = 0;
             if (cudaMemGetInfo(&fb_lv, &tb_lv) == cudaSuccess) {
                 const int lv_res = strata::core::low_vram_auto_reserve_mib(true, o.vram_reserve_given, o.vram_reserve_mib, (uint64_t) tb_lv);
@@ -19836,6 +19896,141 @@ int main(int argc, char** argv) {
                 std::printf("ERR an adaptive refill failed\n");
                 return 1;
             }
+#ifdef STRATA_INLINE_VISION
+            if (line.rfind("ENC ", 0) == 0) {
+                if (!inline_vit) {
+                    std::printf("ERR inline vision is not enabled (start with --mmproj PATH)\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (batch_on()) {
+                    std::printf("ERR ENC: not while batch slots are decoding\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                const std::string rest = line.substr(4);
+                const size_t sp = rest.rfind(' ');
+                if (sp == std::string::npos || sp == 0 || sp + 1 >= rest.size()) {
+                    std::printf("ERR expected: ENC <image> <output>\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                const std::string img_path = rest.substr(0, sp);
+                const std::string out_path = rest.substr(sp + 1);
+                const auto enc_t0 = Clock::now();
+                strata_vit::ImageU8 src_img;
+                strata_vit::PreparedImage prep_img;
+                std::string verr;
+                const strata_vit::VitGeometry& vgeo = inline_vit->geometry();
+                if (!strata_vit::image_load_file(img_path, src_img, verr)) {
+                    std::printf("ERR cannot read the image %s (%s)\n", img_path.c_str(), verr.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (!strata_vit::prepare_image(src_img, vgeo, o.vision_min_tokens, o.vision_max_tokens, prep_img, verr)) {
+                    std::printf("ERR the image could not be preprocessed (%s)\n", verr.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                const int n_expect = (prep_img.w / vgeo.align()) * (prep_img.h / vgeo.align());
+                if (o.vision_max_tokens > 0 && n_expect > o.vision_max_tokens + o.vision_max_tokens / 8) {
+                    std::printf("ERR the picture became %d image tokens, over the limit of %d\n", n_expect, o.vision_max_tokens);
+                    std::fflush(stdout);
+                    continue;
+                }
+                const int patches = (prep_img.w / vgeo.patch) * (prep_img.h / vgeo.patch);
+                const size_t need = inline_vit->arena_bytes_needed(patches);
+                void* arena_ptr = nullptr;
+                size_t arena_bytes = 0;
+                bool arena_owned = false;
+                int32_t borrowed_first = -1;
+                std::vector<std::pair<int32_t, int32_t>> borrowed_slots;
+                (void) cudaDeviceSynchronize();
+                if (xcache.valid() && !xcache.sealed() && xcache.slots() > 0 && srcp != nullptr &&
+                    d_res != nullptr && !host_res.empty() && xcache.bytes() >= (int64_t) need) {
+                    const int64_t total_b = xcache.bytes();
+                    int32_t lo = 0, hi = (int32_t) xcache.slots() - 1, best = 0;
+                    while (lo <= hi) {
+                        const int32_t mid = lo + (hi - lo) / 2;
+                        const int64_t avail = total_b - (int64_t) xcache.slot_offset(mid);
+                        if (avail >= (int64_t) need) { best = mid; lo = mid + 1; }
+                        else { hi = mid - 1; }
+                    }
+                    borrowed_first = best;
+                    arena_ptr = xcache.device_slot(borrowed_first);
+                    arena_bytes = (size_t) (total_b - (int64_t) xcache.slot_offset(borrowed_first));
+                    const int64_t le0 = multi_gpu ? split_at[0] : g.n_layers;
+                    for (int64_t l = 0; l < le0; ++l) {
+                        for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                            const size_t idx = (size_t) (l * g.n_expert + ex);
+                            if (host_res[idx] >= borrowed_first) borrowed_slots.emplace_back((int32_t) idx, host_res[idx]);
+                        }
+                    }
+                } else {
+                    if (cudaMalloc(&arena_ptr, need) == cudaSuccess) {
+                        arena_bytes = need;
+                        arena_owned = true;
+                    } else {
+                        (void) cudaGetLastError();
+                        std::printf("ERR inline vision needs %zu MiB VRAM arena (not available)\n", (need + (1 << 20) - 1) >> 20);
+                        std::fflush(stdout);
+                        continue;
+                    }
+                }
+                std::vector<float> vrows;
+                int vnx = 0, vny = 0;
+                const bool enc_ok = inline_vit->encode_with_arena(prep_img, arena_ptr, arena_bytes, vrows, vnx, vny, verr);
+                // Always restore borrowed ExpertCache tail slots (or free fallback malloc) before returning
+                if (arena_owned) {
+                    (void) cudaFree(arena_ptr);
+                } else if (borrowed_first >= 0) {
+                    std::string rerr;
+                    bool rok = xcache.scrub_loan_boundary(borrowed_first, rerr);
+                    for (const auto& [idx, sl] : borrowed_slots) {
+                        if (!rok) break;
+                        const uint8_t* b = srcp->blob_stable(idx / g.n_expert, idx % g.n_expert);
+                        const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(idx / g.n_expert);
+                        rok = (b != nullptr) && (refill_blocking() ? xcache.fill_slot_blocking(sl, b, rerr, nb)
+                                                                   : xcache.fill_slot_queued(sl, b, rerr, nb));
+                        if (rok && !refill_blocking()) srcp->note_async_read(b, nullptr);
+                    }
+                    if (rok && !refill_blocking()) rok = xcache.sync_queued(rerr);
+                    if (!rok) {
+                        std::fprintf(stderr, "strata serve: inline vision refill failed (%s); evicting %zu slots\n",
+                                     rerr.c_str(), borrowed_slots.size());
+                        for (const auto& [idx, sl] : borrowed_slots) host_res[(size_t) idx] = strata::core::kNotResident;
+                        (void) res_upload();
+                    }
+                }
+                if (!enc_ok) {
+                    std::printf("ERR the vision encoder failed (%s)\n", verr.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                const int vn = vnx * vny;
+                std::FILE* vf = std::fopen(out_path.c_str(), "wb");
+                if (!vf) {
+                    std::printf("ERR cannot write %s\n", out_path.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                const int32_t hdr[5] = {0x31455653, vn, vnx, vny, vgeo.out_dim};
+                const bool wok = std::fwrite(hdr, sizeof hdr, 1, vf) == 1 &&
+                                 std::fwrite(vrows.data(), sizeof(float) * (size_t) vgeo.out_dim, (size_t) vn, vf) == (size_t) vn;
+                std::fclose(vf);
+                if (!wok) {
+                    std::printf("ERR short write to %s\n", out_path.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - enc_t0).count();
+                std::fprintf(stderr, "strata serve: inline vision ENC %dx%d -> %d tokens (%dx%d), borrowed %zu slots (%.0f MiB), %.0f ms\n",
+                             prep_img.w, prep_img.h, vn, vnx, vny, borrowed_slots.size(), (double) arena_bytes / 1048576.0, ms);
+                std::printf("OK %d %d %d %.0f\n", vn, vnx, vny, ms);
+                std::fflush(stdout);
+                continue;
+            }
+#endif
             admit_slot = -1;
             bool bgen_rewritten = false, bgen_img = false;
             char* bgen_tail = nullptr;
@@ -24623,6 +24818,9 @@ int main(int argc, char** argv) {
                 // from it.  One flag read per window; a request that ends by its cap or EOS never sets the flag.
                 if (stop_skip && stop_req.load() &&
                     strata::core::serve_skip_stopped_window(true, true, merged, first_window, ver.commit_deferred())) {
+                    for (int64_t j = 0; j < ss.qsa_alloc; ++j)
+                        if (ss.qsa_states[ss.qsa_ord0 + j].host.cold != nullptr)
+                            strata::kernels::kv_cold_discard(ss.qsa_states[ss.qsa_ord0 + j].host);
                     finish = "cancel";
                     break;
                 }
@@ -26221,6 +26419,10 @@ int main(int argc, char** argv) {
                 }
             }
             const bool ple_tree_ok = !ss.ple.ready() || ((ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) && ss.ple.w.value_bf16 != nullptr);
+            if (ureq > 0 && strata::kernels::kv_cold_ram_enabled()) {
+                std::fprintf(stderr, "strata generate: STRATA_UBTREE disabled under STRATA_KV_COLD=ram (using linear speculation)\n");
+                ureq = 0;
+            }
             if (ureq > 0 && use_df2 && !multi_gpu && ple_tree_ok && o.greedy && o.spec_corrupt <= 0 && follow.empty() && o.spec_oracle.empty()) {
                 ubtree_mode = ureq;
                 const bool use_sink = (ureq != 3);

@@ -5947,6 +5947,13 @@ bool Verifier::commit(int n_keep, std::string& err) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
             ss_->ple_prev[1] = last_tokens_[t];
         }
+    // STRATA_KV_COLD=ram: flush accepted decode cells from pinned append ring into unpinned cold RAM (~2 us).
+    for (int64_t l = lb_, qi = 0; l < le_; ++l) {
+        if (!is_qsa_layer(*g_, l)) continue;
+        const QsaState& st = ss_->qsa_states[qi++];
+        if (st.kv_mode == 1 && st.host.cold != nullptr)
+            strata::kernels::kv_cold_commit(st.host, last_pos0_, n_keep, last_t_);
+    }
 #ifdef STRATA_WITH_LOOP
     if (h_cd_omega_ != nullptr) {
         const auto& la = strata::kernels::loop_adapter();
@@ -6997,6 +7004,13 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
         c[1] = n - 1;
         for (int j = 0; j < max_t_; ++j)
             c[2 + j] = j < n ? (int32_t) last_pos_b_[first + j] : -1;
+        SessionState& sx = *slots_[(size_t) last_rows_[first]];
+        for (int64_t l = lb_, qi = 0; l < le_; ++l) {
+            if (!is_qsa_layer(*g_, l)) continue;
+            const QsaState& st = sx.qsa_states[qi++];
+            if (st.kv_mode == 1 && st.host.cold != nullptr)
+                strata::kernels::kv_cold_commit(st.host, last_pos_b_[first], n, t - first);
+        }
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const bool need_sync = !batch_self_commits(last_rows_, S);

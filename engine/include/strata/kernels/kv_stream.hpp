@@ -24,11 +24,46 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 
 #include <cstdint>
+#include <string>
 
 namespace strata::kernels {
 
-/// The host copy of one layer's K/V: device-mapped pointers (UVA) into pinned memory, identity layout
-/// `[block][kv_head][page_size][head_dim]`. All null when the layer is fully resident.
+/// Power-of-two ring capacity (cells) for unpinned cold-RAM decode append staging (STRATA_KV_COLD=ram).
+inline constexpr int kKvColdRing = 128;
+
+/// Pinned+mapped per-layer append staging ring & cold-RAM metadata (allocated ONLY when STRATA_KV_COLD=ram).
+/// GPU append kernels write freshly quantized cells into the 128-cell ring (index `pos & (kKvColdRing - 1)`),
+/// never dereferencing unpinned cold RAM; the host KV worker overlays any matching fresh cell onto fetched cold
+/// blocks inside `kv_stream_resolve`, and `kv_cold_commit` flushes accepted cells into unpinned cold RAM on commit.
+struct KvColdRing {
+    int32_t  pos[kKvColdRing];      ///< [r] = cell pos written to ring slot r, or -1
+    int32_t  fmt;                   ///< KvFormat
+    int32_t  n_head_kv;
+    int32_t  head_dim;
+    int32_t  page_size;
+    int32_t  n_runs;                ///< 2..4 pool arrays
+    int32_t  block_stride;          ///< packed stride (16B-aligned) of one block in shared read_stage
+    int32_t  run_len[4];            ///< bytes per block for run a
+    int32_t  run_off[4];            ///< byte offset of run a inside a packed read_stage block
+    int32_t  cell_stride[4];        ///< bytes per (cell, kv_head) for run a
+    int64_t  n_blocks;
+    // Device-mapped (and host-accessible) pointers to the 128-cell (32-block) pinned append ring:
+    uint16_t* k_pool;
+    uint16_t* v_pool;
+    int8_t*   k_q;
+    int8_t*   v_q;
+    uint16_t* k_scale;
+    uint16_t* v_scale;
+    uint8_t*  k_q4;
+    uint8_t*  v_q4;
+    // Host-side pointers (used ONLY by host KV worker thread & commit; NEVER dereferenced on GPU):
+    uint8_t*       cold_src[4];     ///< unpinned swappable mmap pool bases [0..n_runs-1]
+    const uint8_t* ring_src[4];     ///< host pointers to the 128-cell ring bases [0..n_runs-1]
+    const int32_t* miss_block_host; ///< host pointer to pinned+mapped KvStreamMap::miss_block
+};
+
+/// The host copy of one layer's K/V: device-mapped pointers (UVA) into pinned memory, or (when `cold != nullptr`)
+/// CPU pointers into unpinned swappable anonymous mmap backed by `cold` pinned staging ring + host worker.
 struct KvHostPools {
     uint16_t* k_pool = nullptr;   ///< fp16 mode
     uint16_t* v_pool = nullptr;
@@ -38,6 +73,7 @@ struct KvHostPools {
     uint16_t* v_scale = nullptr;
     uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
     uint8_t* v_q4 = nullptr;
+    KvColdRing* cold = nullptr;   ///< non-null ONLY in STRATA_KV_COLD=ram mode (device-mapped pointer)
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
 };
 
@@ -54,11 +90,13 @@ enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3 };
 inline KvHostPools kv_hybrid_k_half(const KvHostPools& h) {
     KvHostPools r;
     r.k_q = h.k_q; r.v_q = h.k_q; r.k_scale = h.k_scale; r.v_scale = h.k_scale;
+    r.cold = h.cold;
     return r;
 }
 inline KvHostPools kv_hybrid_v_half(const KvHostPools& h) {
     KvHostPools r;
     r.k_q4 = h.v_q4; r.v_q4 = h.v_q4;
+    r.cold = h.cold;
     return r;
 }
 
@@ -135,5 +173,18 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m);
 
 /// Bytes of one block (page) of K and V together.
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt);
+
+/// STRATA_KV_COLD=ram: keep authoritative streamed K/V in unpinned swappable anonymous mmap instead of pinning GBs.
+bool kv_cold_ram_enabled();
+/// Initialize one streamed layer's cold-RAM staging ring & pinned+mapped miss_block (and lazy global runtime/worker).
+bool kv_cold_layer_init(KvHostPools& host, KvStreamMap& map, int fmt, int64_t n_blocks, const QsaShapes& s,
+                        std::string& err);
+/// Commit `n_keep` accepted cells `[pos0, pos0 + n_keep)` from pinned append ring into unpinned cold RAM and
+/// invalidate rejected draft cells `[pos0 + n_keep, pos0 + n_total)`.
+void kv_cold_commit(const KvHostPools& host, int64_t pos0, int n_keep, int n_total);
+/// Clear all uncommitted entries in the layer's pinned append ring (called on reset / restore / cancelled window).
+void kv_cold_discard(const KvHostPools& host);
+/// Total pinned host bytes actually held by the cold-RAM runtime + all per-layer staging rings.
+uint64_t kv_cold_pinned_bytes();
 
 }  // namespace strata::kernels

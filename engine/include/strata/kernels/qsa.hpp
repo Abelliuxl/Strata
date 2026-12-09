@@ -90,6 +90,7 @@
 #include "strata/core/geometry.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace strata::kernels {
 
@@ -375,5 +376,15 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
 void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* steps,
                      int step_stride, const float* kcur, const float* vcur, int cur_stride, int n_tokens,
                      const QsaShapes& s, void* stream, const KvHostPools* host = nullptr);
+
+/// Opt-in FP8 E4M3 storage for QSA pooled indexer keys (`STRATA_IDX_FP8=1`):
+/// 1 byte/element instead of 4 (saves 960 MiB VRAM at 1M context and 4x scan bandwidth).
+inline bool qsa_idx_fp8_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_IDX_FP8");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
 
 }  // namespace strata::kernels

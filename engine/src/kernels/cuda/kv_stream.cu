@@ -2,12 +2,27 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/thread_name.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 namespace strata::kernels {
 namespace {
@@ -248,6 +263,248 @@ __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slot
         table[i] = (int32_t) (i % n_slots);
 }
 
+// ================================ STRATA_KV_COLD=ram RUNTIME ================================
+// Authoritative cold KV lives in unpinned swappable anonymous mmap (0 upfront pinned RAM).
+// A single shared 16 MiB pinned+mapped read_stage + 256 B doorbell + 1 aux worker thread services
+// cold block misses inside CUDA Graphs (zero host wakeup on hot hits) and double-buffered prefill DMA.
+
+constexpr size_t kColdReadStageBytes = 16u << 20;   // 16 MiB shared across all layers
+
+struct alignas(64) KvColdDoorbell {
+    volatile uint32_t req_seq = 0;
+    volatile uint32_t ack_seq = 0;
+    volatile uint32_t quit = 0;
+    volatile int32_t  offset = 0;
+    volatile int32_t  need = 0;
+    KvColdRing* volatile ring = nullptr;
+};
+
+struct ColdStageRuns {
+    const uint8_t* stage_base;
+    uint8_t* dst[4];
+    int len[4];
+    int off[4];
+    int block_stride;
+    int n;
+};
+
+__device__ __forceinline__ void kv_cold_gpu_pause() {
+#if !defined(__HIPCC__) && __CUDA_ARCH__ >= 700
+    __nanosleep(100);
+#endif
+}
+
+__global__ void cold_fetch_doorbell_kernel(const int32_t* __restrict__ ctl, KvColdRing* ring_host,
+                                           KvColdDoorbell* db, int offset, int max_count) {
+    const int total = ctl[2];
+    const int rem = total - offset;
+    if (rem <= 0) return;  // hot hit fast path: <1 us, ZERO host wakeup
+    const int n = rem < max_count ? rem : max_count;
+    __threadfence_system();  // flush miss_block[] & append-ring writes to host visibility
+    db->ring = ring_host;
+    db->offset = offset;
+    db->need = n;
+    const uint32_t next_seq = db->req_seq + 1u;
+    __threadfence_system();
+    db->req_seq = next_seq;
+    __threadfence_system();
+    while (db->ack_seq != next_seq) kv_cold_gpu_pause();
+    __threadfence_system();
+}
+
+__global__ void cold_copy_staged_kernel(KvStreamMap m, ColdStageRuns r, int offset, int max_count) {
+    const int total = m.ctl[2];
+    const int rem = total - offset;
+    if (rem <= 0) return;
+    const int need = rem < max_count ? rem : max_count;
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const long long sl = m.miss_slot[offset + k];
+        const uint8_t* blk = r.stage_base + (long long) k * r.block_stride;
+        for (int a = 0; a < r.n; ++a) {
+            const uint4* src = reinterpret_cast<const uint4*>(blk + r.off[a]);
+            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+        }
+    }
+}
+
+struct KvColdRuntime {
+    std::mutex mu;
+    bool initialized = false;
+    uint8_t* read_stage_host = nullptr;
+    uint8_t* read_stage_dev = nullptr;
+    KvColdDoorbell* db_host = nullptr;
+    KvColdDoorbell* db_dev = nullptr;
+    cudaEvent_t stage_ev[2] = {nullptr, nullptr};
+    std::thread worker;
+    std::atomic<uint64_t> pinned_bytes{0};
+
+    static KvColdRuntime& get() {
+        static KvColdRuntime rt;
+        return rt;
+    }
+
+    static void cpu_pause() {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#endif
+    }
+
+    void worker_loop() {
+        strata::platform::name_this_thread("strata-kv-cold");
+        strata::aux_cpus::pin_current_thread();
+#if defined(__linux__)
+        (void) prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
+        // If --aux-cpus is off, keep this thread off the host core (0) and physical pool cores (1..nproc/2-1)
+        // by pinning it to the last logical CPU (SMT sibling), so it never contends with ExpertPool.
+        const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu >= 2) {
+            cpu_set_t cur{};
+            CPU_ZERO(&cur);
+            if (sched_getaffinity(0, sizeof(cur), &cur) == 0 && CPU_COUNT(&cur) > 2) {
+                cpu_set_t set{};
+                CPU_ZERO(&set);
+                CPU_SET((int) (ncpu - 1), &set);
+                (void) sched_setaffinity(0, sizeof(set), &set);
+            }
+        }
+#endif
+        uint32_t last_seq = 0;
+        int active_spins = 0;
+        int warm_sleeps = 0;
+        constexpr int kHotSpinBudget = 400;      // ~3-4 us: catches back-to-back chunks, sleeps before ExpertPool!
+        constexpr int kWarmSleepBudget = 4000;   // ~30-60 ms of 5 us crisp sleep (timerslack=1ns) during active decode
+        while (db_host->quit == 0) {
+            const uint32_t seq = db_host->req_seq;
+            if (seq == last_seq) {
+                if (active_spins > 0) {
+                    --active_spins;
+                    cpu_pause();
+                } else if (warm_sleeps > 0) {
+                    --warm_sleeps;
+                    std::this_thread::sleep_for(std::chrono::microseconds(5));
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds(250));
+                }
+                continue;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const KvColdRing* ring = db_host->ring;
+            const int off = db_host->offset;
+            const int n = db_host->need;
+            const int32_t* mb = ring->miss_block_host;
+            const int ps = ring->page_size;
+            const int n_runs = ring->n_runs;
+            const int n_kv = ring->n_head_kv;
+            const size_t bstride = (size_t) ring->block_stride;
+            for (int k = 0; k < n; ++k) {
+                const int64_t b = (int64_t) mb[off + k];
+                uint8_t* blk_dst = read_stage_host + (size_t) k * bstride;
+                for (int a = 0; a < n_runs; ++a) {
+                    std::memcpy(blk_dst + ring->run_off[a],
+                                ring->cold_src[a] + (size_t) b * (size_t) ring->run_len[a],
+                                (size_t) ring->run_len[a]);
+                }
+                // Overlay any freshly appended intra-window cells in block `b` (O(page_size) = 4 checks).
+                const int64_t cell0 = b * (int64_t) ps;
+                for (int c = 0; c < ps; ++c) {
+                    const int64_t p = cell0 + c;
+                    const int rpos = (int) (p & (kKvColdRing - 1));
+                    if (ring->pos[rpos] == (int32_t) p) {
+                        const int rblk = rpos / ps;
+                        for (int a = 0; a < n_runs; ++a) {
+                            const int cs = ring->cell_stride[a];
+                            const uint8_t* sblk = ring->ring_src[a] + (size_t) rblk * (size_t) ring->run_len[a];
+                            uint8_t* dblk = blk_dst + ring->run_off[a];
+                            for (int h = 0; h < n_kv; ++h) {
+                                const size_t hc = (size_t) (h * ps + c) * (size_t) cs;
+                                std::memcpy(dblk + hc, sblk + hc, (size_t) cs);
+                            }
+                        }
+                    }
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+            db_host->ack_seq = seq;
+            last_seq = seq;
+            active_spins = kHotSpinBudget;
+            warm_sleeps = kWarmSleepBudget;
+        }
+    }
+
+    bool ensure_init(std::string& err) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (initialized) return true;
+        if (cudaHostAlloc((void**) &read_stage_host, kColdReadStageBytes,
+                          cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &read_stage_dev, read_stage_host, 0) != cudaSuccess) {
+            err = "kv_cold: cannot allocate 16 MiB pinned read staging buffer";
+            return false;
+        }
+        if (cudaHostAlloc((void**) &db_host, sizeof(KvColdDoorbell),
+                          cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &db_dev, db_host, 0) != cudaSuccess) {
+            err = "kv_cold: cannot allocate pinned doorbell";
+            return false;
+        }
+        new (db_host) KvColdDoorbell();
+        if (cudaEventCreateWithFlags(&stage_ev[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&stage_ev[1], cudaEventDisableTiming) != cudaSuccess) {
+            err = "kv_cold: cannot create staging events";
+            return false;
+        }
+        pinned_bytes.fetch_add(kColdReadStageBytes + sizeof(KvColdDoorbell));
+        worker = std::thread([this] { worker_loop(); });
+        std::atexit([] {
+            KvColdRuntime& r = KvColdRuntime::get();
+            if (r.db_host != nullptr) r.db_host->quit = 1;
+            if (r.worker.joinable()) r.worker.join();
+        });
+        initialized = true;
+        return true;
+    }
+};
+
+ColdStageRuns cold_stage_runs_of(const QsaAttnPools& slots, const KvColdRing* ring, const uint8_t* stage_dev) {
+    ColdStageRuns sr{};
+    sr.stage_base = stage_dev;
+    sr.block_stride = ring->block_stride;
+    sr.n = ring->n_runs;
+    for (int a = 0; a < ring->n_runs; ++a) {
+        sr.len[a] = ring->run_len[a];
+        sr.off[a] = ring->run_off[a];
+    }
+    if (ring->fmt == kKvHybrid) {
+        sr.dst[0] = (uint8_t*) slots.k_q;
+        sr.dst[1] = (uint8_t*) slots.k_scale;
+        sr.dst[2] = (uint8_t*) slots.v_q4;
+    } else if (ring->fmt == kKvQ4) {
+        sr.dst[0] = (uint8_t*) slots.k_q4;
+        sr.dst[1] = (uint8_t*) slots.v_q4;
+    } else if (ring->fmt == kKvInt8) {
+        sr.dst[0] = (uint8_t*) slots.k_q;
+        sr.dst[1] = (uint8_t*) slots.v_q;
+        sr.dst[2] = (uint8_t*) slots.k_scale;
+        sr.dst[3] = (uint8_t*) slots.v_scale;
+    } else {
+        sr.dst[0] = (uint8_t*) slots.k_pool;
+        sr.dst[1] = (uint8_t*) slots.v_pool;
+    }
+    return sr;
+}
+
+void launch_cold_copy(const KvStreamMap& m, const QsaAttnPools& slots, KvColdRing* ring, cudaStream_t cs) {
+    KvColdRuntime& rt = KvColdRuntime::get();
+    const int stage_cap = std::max(1, (int) (kColdReadStageBytes / (size_t) ring->block_stride));
+    const ColdStageRuns sr = cold_stage_runs_of(slots, ring, rt.read_stage_dev);
+    for (int off = 0; off < (int) m.n_slots; off += stage_cap) {
+        cold_fetch_doorbell_kernel<<<1, 1, 0, cs>>>(m.ctl, ring, rt.db_dev, off, stage_cap);
+        check("cold doorbell");
+        cold_copy_staged_kernel<<<96, 128, 0, cs>>>(m, sr, off, stage_cap);
+        check("cold copy");
+    }
+}
+
 }  // namespace
 
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
@@ -283,8 +540,12 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
-    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
-    check("copy");
+    if (host.cold != nullptr) {
+        launch_cold_copy(m, slots, host.cold, (cudaStream_t) stream);
+    } else {
+        copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+        check("copy");
+    }
 }
 
 void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
@@ -325,9 +586,23 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
     const cudaStream_t cs = (cudaStream_t) stream;
     resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
     check("resolve groups");
-    const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
-    copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
-    check("copy groups");
+    bool any_cold = false;
+    for (int i = 0; i < g.ng; ++i)
+        if (g.host[i].cold != nullptr) any_cold = true;
+    if (any_cold) {
+        for (int i = 0; i < g.ng; ++i) {
+            if (g.host[i].cold != nullptr) {
+                launch_cold_copy(g.map[i], g.slots[i], g.host[i].cold, cs);
+            } else {
+                copy_kernel<<<96, 128, 0, cs>>>(g.map[i], cg.runs[i]);
+                check("copy group pinned");
+            }
+        }
+    } else {
+        const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
+        copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
+        check("copy groups");
+    }
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {
@@ -350,11 +625,42 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
 
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
                         const QsaShapes& s, void* stream) {
+    if (host.cold != nullptr) kv_cold_discard(host);
     if (n_blocks <= 0) return;
     const Runs r = runs_of(stage, host, fmt, s);
+    cudaStream_t cs = (cudaStream_t) stream;
+    if (host.cold != nullptr) {
+        // Double-buffered H2D from unpinned swappable cold RAM through the 2 x 8 MiB halves of read_stage.
+        KvColdRuntime& rt = KvColdRuntime::get();
+        constexpr size_t kHalf = kColdReadStageBytes / 2;
+        bool armed[2] = {false, false};
+        int half = 0;
+        for (int a = 0; a < r.n; ++a) {
+            size_t rem = (size_t) n_blocks * (size_t) r.len[a];
+            size_t off = 0;
+            while (rem > 0) {
+                const size_t chunk = std::min(rem, kHalf);
+                if (armed[half]) {
+                    if (cudaEventSynchronize(rt.stage_ev[half]) != cudaSuccess) check("stage cold ev sync");
+                    armed[half] = false;
+                }
+                uint8_t* sb = rt.read_stage_host + (size_t) half * kHalf;
+                std::memcpy(sb, r.src[a] + off, chunk);
+                if (cudaMemcpyAsync(r.dst[a] + off, sb, chunk, cudaMemcpyHostToDevice, cs) != cudaSuccess)
+                    check("stage cold h2d");
+                if (cudaEventRecord(rt.stage_ev[half], cs) != cudaSuccess) check("stage cold ev rec");
+                armed[half] = true;
+                half ^= 1;
+                off += chunk;
+                rem -= chunk;
+            }
+        }
+        for (int h = 0; h < 2; ++h)
+            if (armed[h] && cudaEventSynchronize(rt.stage_ev[h]) != cudaSuccess) check("stage cold final sync");
+        return;
+    }
     for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
-                            (cudaStream_t) stream) != cudaSuccess)
+        if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault, cs) != cudaSuccess)
             check("stage");
 }
 
@@ -362,10 +668,222 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
                         const QsaShapes& s, void* stream) {
     if (b1 <= b0) return;
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
+    cudaStream_t cs = (cudaStream_t) stream;
+    if (host.cold != nullptr) {
+        // Batched D2H through shared 16 MiB pinned read_stage into unpinned swappable cold RAM.
+        KvColdRuntime& rt = KvColdRuntime::get();
+        size_t total = 0;
+        for (int a = 0; a < r.n; ++a) total += (size_t) (b1 - b0) * (size_t) r.len[a];
+        if (total <= kColdReadStageBytes) {
+            size_t off = 0;
+            for (int a = 0; a < r.n; ++a) {
+                const size_t nb = (size_t) (b1 - b0) * (size_t) r.len[a];
+                if (cudaMemcpyAsync(rt.read_stage_host + off, r.dst[a] + b0 * r.len[a], nb,
+                                    cudaMemcpyDeviceToHost, cs) != cudaSuccess)
+                    check("unstage cold d2h");
+                off += nb;
+            }
+            if (cudaStreamSynchronize(cs) != cudaSuccess) check("unstage cold sync");
+            off = 0;
+            for (int a = 0; a < r.n; ++a) {
+                const size_t nb = (size_t) (b1 - b0) * (size_t) r.len[a];
+                std::memcpy((void*) (r.src[a] + b0 * r.len[a]), rt.read_stage_host + off, nb);
+                off += nb;
+            }
+        } else {
+            for (int a = 0; a < r.n; ++a) {
+                size_t rem = (size_t) (b1 - b0) * (size_t) r.len[a];
+                size_t off = 0;
+                while (rem > 0) {
+                    const size_t chunk = std::min(rem, kColdReadStageBytes);
+                    if (cudaMemcpyAsync(rt.read_stage_host, r.dst[a] + b0 * r.len[a] + off, chunk,
+                                        cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+                        cudaStreamSynchronize(cs) != cudaSuccess)
+                        check("unstage cold chunk");
+                    std::memcpy((void*) (r.src[a] + b0 * r.len[a] + off), rt.read_stage_host, chunk);
+                    off += chunk;
+                    rem -= chunk;
+                }
+            }
+        }
+        return;
+    }
     for (int a = 0; a < r.n; ++a)
         if (cudaMemcpyAsync((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a], (size_t) ((b1 - b0) * r.len[a]),
-                            cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+                            cudaMemcpyDefault, cs) != cudaSuccess)
             check("unstage");
+}
+
+bool kv_cold_ram_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_KV_COLD");
+        if (e == nullptr || e[0] == '\0' || e[0] == '0') return false;
+        return std::strcmp(e, "ram") == 0 || std::strcmp(e, "RAM") == 0 || std::strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
+bool kv_cold_layer_init(KvHostPools& host, KvStreamMap& map, int fmt, int64_t n_blocks, const QsaShapes& s,
+                        std::string& err) {
+    KvColdRuntime& rt = KvColdRuntime::get();
+    if (!rt.ensure_init(err)) return false;
+
+    const int ps = (int) s.page_size;
+    const int n_kv = (int) s.n_head_kv;
+    const int hd = (int) s.head_dim;
+    const int ring_blocks = kKvColdRing / ps;
+    if (kKvColdRing % ps != 0) {
+        err = "kv_cold: page_size must divide kKvColdRing";
+        return false;
+    }
+
+    int n_runs = 0;
+    int cell_stride[4] = {};
+    int run_len[4] = {};
+    uint8_t* cold_src[4] = {};
+    if (fmt == kKvHybrid) {
+        n_runs = 3;
+        cell_stride[0] = hd;
+        cell_stride[1] = (hd / KV_Q8_GROUP) * 2;
+        cell_stride[2] = (int) kv_q4_bytes_per_head(hd);
+        cold_src[0] = (uint8_t*) host.k_q;
+        cold_src[1] = (uint8_t*) host.k_scale;
+        cold_src[2] = (uint8_t*) host.v_q4;
+    } else if (fmt == kKvQ4) {
+        n_runs = 2;
+        cell_stride[0] = cell_stride[1] = (int) kv_q4_bytes_per_head(hd);
+        cold_src[0] = (uint8_t*) host.k_q4;
+        cold_src[1] = (uint8_t*) host.v_q4;
+    } else if (fmt == kKvInt8) {
+        n_runs = 4;
+        cell_stride[0] = cell_stride[1] = hd;
+        cell_stride[2] = cell_stride[3] = (hd / KV_Q8_GROUP) * 2;
+        cold_src[0] = (uint8_t*) host.k_q;
+        cold_src[1] = (uint8_t*) host.v_q;
+        cold_src[2] = (uint8_t*) host.k_scale;
+        cold_src[3] = (uint8_t*) host.v_scale;
+    } else {
+        n_runs = 2;
+        cell_stride[0] = cell_stride[1] = hd * 2;
+        cold_src[0] = (uint8_t*) host.k_pool;
+        cold_src[1] = (uint8_t*) host.v_pool;
+    }
+    int run_off[4] = {};
+    int block_stride = 0;
+    size_t ring_data_bytes = 0;
+    for (int a = 0; a < n_runs; ++a) {
+        run_len[a] = n_kv * ps * cell_stride[a];
+        run_off[a] = block_stride;
+        block_stride = (block_stride + run_len[a] + 15) & ~15;
+        ring_data_bytes += ((size_t) ring_blocks * (size_t) run_len[a] + 63u) & ~63u;
+    }
+
+    auto align64 = [](size_t n) { return (n + 63u) & ~63u; };
+    const size_t hdr_bytes = align64(sizeof(KvColdRing));
+    const size_t mb_bytes = align64((size_t) map.n_slots * sizeof(int32_t));
+    const size_t total_pinned = hdr_bytes + mb_bytes + ring_data_bytes;
+    uint8_t* h_buf = nullptr;
+    uint8_t* d_buf = nullptr;
+    if (cudaHostAlloc((void**) &h_buf, total_pinned, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &d_buf, h_buf, 0) != cudaSuccess) {
+        err = "kv_cold: cannot allocate pinned layer staging ring";
+        return false;
+    }
+    if (h_buf != d_buf) {
+        err = "kv_cold: requires UVA (host_ptr == dev_ptr for mapped pinned memory)";
+        (void) cudaFreeHost(h_buf);
+        return false;
+    }
+    std::memset(h_buf, 0, total_pinned);
+    rt.pinned_bytes.fetch_add(total_pinned);
+
+    KvColdRing* ring = reinterpret_cast<KvColdRing*>(h_buf);
+    for (int i = 0; i < kKvColdRing; ++i) ring->pos[i] = -1;
+    ring->fmt = fmt;
+    ring->n_head_kv = n_kv;
+    ring->head_dim = hd;
+    ring->page_size = ps;
+    ring->n_runs = n_runs;
+    ring->block_stride = block_stride;
+    ring->n_blocks = n_blocks;
+    for (int a = 0; a < n_runs; ++a) {
+        ring->run_len[a] = run_len[a];
+        ring->run_off[a] = run_off[a];
+        ring->cell_stride[a] = cell_stride[a];
+        ring->cold_src[a] = cold_src[a];
+    }
+
+    // Redirect map.miss_block to pinned+mapped host array so host worker reads misses with zero D2H copy.
+    int32_t* mb = reinterpret_cast<int32_t*>(h_buf + hdr_bytes);
+    map.miss_block = mb;
+    ring->miss_block_host = mb;
+
+    size_t at = hdr_bytes + mb_bytes;
+    for (int a = 0; a < n_runs; ++a) {
+        uint8_t* p = h_buf + at;
+        ring->ring_src[a] = p;
+        at += align64((size_t) ring_blocks * (size_t) run_len[a]);
+    }
+    if (fmt == kKvHybrid) {
+        ring->k_q = reinterpret_cast<int8_t*>(const_cast<uint8_t*>(ring->ring_src[0]));
+        ring->k_scale = reinterpret_cast<uint16_t*>(const_cast<uint8_t*>(ring->ring_src[1]));
+        ring->v_q4 = const_cast<uint8_t*>(ring->ring_src[2]);
+    } else if (fmt == kKvQ4) {
+        ring->k_q4 = const_cast<uint8_t*>(ring->ring_src[0]);
+        ring->v_q4 = const_cast<uint8_t*>(ring->ring_src[1]);
+    } else if (fmt == kKvInt8) {
+        ring->k_q = reinterpret_cast<int8_t*>(const_cast<uint8_t*>(ring->ring_src[0]));
+        ring->v_q = reinterpret_cast<int8_t*>(const_cast<uint8_t*>(ring->ring_src[1]));
+        ring->k_scale = reinterpret_cast<uint16_t*>(const_cast<uint8_t*>(ring->ring_src[2]));
+        ring->v_scale = reinterpret_cast<uint16_t*>(const_cast<uint8_t*>(ring->ring_src[3]));
+    } else {
+        ring->k_pool = reinterpret_cast<uint16_t*>(const_cast<uint8_t*>(ring->ring_src[0]));
+        ring->v_pool = reinterpret_cast<uint16_t*>(const_cast<uint8_t*>(ring->ring_src[1]));
+    }
+    host.cold = ring;
+    return true;
+}
+
+void kv_cold_commit(const KvHostPools& host, int64_t pos0, int n_keep, int n_total) {
+    KvColdRing* ring = host.cold;
+    if (ring == nullptr) return;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const int ps = ring->page_size;
+    const int n_kv = ring->n_head_kv;
+    const int n_runs = ring->n_runs;
+    for (int t = 0; t < n_keep; ++t) {
+        const int64_t p = pos0 + t;
+        const int rpos = (int) (p & (kKvColdRing - 1));
+        if (ring->pos[rpos] != (int32_t) p) continue;
+        const int64_t b = p / (int64_t) ps;
+        const int c = (int) (p % (int64_t) ps);
+        const int rblk = rpos / ps;
+        for (int a = 0; a < n_runs; ++a) {
+            const int cs = ring->cell_stride[a];
+            const uint8_t* sblk = ring->ring_src[a] + (size_t) rblk * (size_t) ring->run_len[a];
+            uint8_t* dblk = ring->cold_src[a] + (size_t) b * (size_t) ring->run_len[a];
+            for (int h = 0; h < n_kv; ++h) {
+                const size_t hc = (size_t) (h * ps + c) * (size_t) cs;
+                std::memcpy(dblk + hc, sblk + hc, (size_t) cs);
+            }
+        }
+        ring->pos[rpos] = -1;
+    }
+    for (int t = n_keep; t < n_total; ++t) {
+        const int64_t p = pos0 + t;
+        const int rpos = (int) (p & (kKvColdRing - 1));
+        if (ring->pos[rpos] == (int32_t) p) ring->pos[rpos] = -1;
+    }
+}
+
+void kv_cold_discard(const KvHostPools& host) {
+    KvColdRing* ring = host.cold;
+    if (ring == nullptr) return;
+    for (int i = 0; i < kKvColdRing; ++i) ring->pos[i] = -1;
+}
+
+uint64_t kv_cold_pinned_bytes() {
+    return KvColdRuntime::get().pinned_bytes.load();
 }
 
 KvStreamCounters kv_stream_counters(const KvStreamMap& m) {

@@ -584,6 +584,7 @@ namespace {
 // KV streaming (docs/kv-streaming-design.md): 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
 uint64_t g_kv_host_bytes = 0;
+uint64_t g_kv_cold_bytes = 0;
 
 // The KV host copy: pinned and device-mapped. cudaHostAlloc is the default, but under WSL2 the driver caps what
 // cudaHostAlloc(Mapped) may pin at about 1 GiB in all, while cudaHostRegister of ordinary memory is not capped there:
@@ -795,10 +796,18 @@ int64_t qsa_kv_resident_min() {
     return v;
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+uint64_t qsa_kv_cold_bytes() { return g_kv_cold_bytes; }
+
+bool qsa_needs_rope_table() {
+    const char* e = std::getenv("STRATA_ROPE_TABLE");
+    if (e != nullptr && e[0] == '1') return true;
+    return !(strata::kernels::native_rope_enabled() && strata::kernels::native_qsa_indexer_enabled());
+}
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    const uint64_t idx_elem = strata::kernels::qsa_idx_fp8_enabled() ? 1u : 4u;
     uint64_t n = 0;
     if (!(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
@@ -807,9 +816,9 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
+    n += (uint64_t) p.pooled_rows * s.idx_dim * idx_elem;                      // pooled
     n += 16;                                                                   // block_pos
-    if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
+    if (with_rope && qsa_needs_rope_table()) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
     n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
     n += (uint64_t) s.n_head * 4;                                              // pos_dev
     return align_up16(n) + 256;
@@ -905,12 +914,16 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
+    const uint64_t idx_elem = strata::kernels::qsa_idx_fp8_enabled() ? 1u : 4u;
     const uint64_t idx_pooled_begin = c.used;
-    st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+    st.idx_pooled = reinterpret_cast<float*>(c.take_bytes((uint64_t) p.pooled_rows * s.idx_dim * idx_elem));
     st.idx_pooled_allocation = st.idx_pooled;
     st.idx_pooled_allocation_bytes = (size_t) (c.used - idx_pooled_begin);
     st.idx_block_pos = c.take<int32_t>(1);
-    if (share_rope != nullptr) {
+    if (!qsa_needs_rope_table()) {
+        st.cos_tab = nullptr;
+        st.sin_tab = nullptr;
+    } else if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
         st.sin_tab = share_rope->sin_tab;
     } else {
@@ -938,19 +951,43 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
-        if ((h = kv_host_alloc(bytes)) == nullptr ||
-            cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
-            // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
-            if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
-                                 "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
-                                 "or run without --kv-resident\n", (double) bytes / 1073741824.0,
-                                 (double) g_kv_host_bytes / 1073741824.0);
-            return 0;
+#if !defined(_WIN32)
+        const bool use_cold_ram = (p.mode == 1) && strata::kernels::kv_cold_ram_enabled();
+#else
+        const bool use_cold_ram = false;
+#endif
+        if (use_cold_ram) {
+#if !defined(_WIN32)
+            void* m = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (m == MAP_FAILED) {
+                std::fprintf(stderr, "strata: KV cold RAM: mmap(%.2f GiB) failed\n", (double) bytes / 1073741824.0);
+                return 0;
+            }
+#ifdef MADV_NOHUGEPAGE
+            (void) madvise(m, (size_t) bytes, MADV_NOHUGEPAGE);
+#endif
+            h = (uint8_t*) m;
+            d = h;   // CPU pointer into unpinned swappable mmap (NEVER dereferenced directly by GPU)
+            g_kv_cold_bytes += bytes;
+            st.host_cpu_base = h;
+            st.host_device_base = nullptr;
+            st.host_allocation_bytes = (size_t) bytes;
+#endif
+        } else {
+            if ((h = kv_host_alloc(bytes)) == nullptr ||
+                cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+                // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
+                if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
+                                     "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
+                                     "or run without --kv-resident\n", (double) bytes / 1073741824.0,
+                                     (double) g_kv_host_bytes / 1073741824.0);
+                return 0;
+            }
+            g_kv_host_bytes += bytes;
+            st.host_cpu_base = h;
+            st.host_device_base = d;
+            st.host_allocation_bytes = (size_t) bytes;
         }
-        g_kv_host_bytes += bytes;
-        st.host_cpu_base = h;
-        st.host_device_base = d;
-        st.host_allocation_bytes = (size_t) bytes;
         Cursor hc{d};
         if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
@@ -968,12 +1005,19 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
             st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
         }
+        if (use_cold_ram) {
+            std::string cerr;
+            if (!strata::kernels::kv_cold_layer_init(st.host, st.map, qsa_kv_format(st), pages, s, cerr)) {
+                std::fprintf(stderr, "strata: KV cold RAM init failed: %s\n", cerr.c_str());
+                return 0;
+            }
+        }
     }
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
     // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
     // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
     // The process's rope scaling (none by default) is INSIDE the table - the rotation kernels cannot tell.
-    if (share_rope == nullptr) {
+    if (share_rope == nullptr && st.cos_tab != nullptr) {
         std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
         strata::kernels::build_rope_table((int) s.n_rot, strata::kernels::rope_scaling(), (int) max_cells,
                                           hc.data(), hs.data());
@@ -1024,9 +1068,19 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
     // carries the unwritten cells past the end, which nothing reads.
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
+    if (st.host.cold != nullptr) {
+        if (cs != nullptr) (void) cudaStreamSynchronize(cs);
+        else (void) cudaDeviceSynchronize();
+        strata::kernels::kv_cold_discard(st.host);
+#if !defined(_WIN32) && defined(MADV_DONTNEED)
+        if (st.host_cpu_base != nullptr && st.host_allocation_bytes > 0)
+            (void) madvise(st.host_cpu_base, st.host_allocation_bytes, MADV_DONTNEED);
+#endif
+    }
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
-    cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    const size_t idx_elem = strata::kernels::qsa_idx_fp8_enabled() ? 1u : 4u;
+    cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * idx_elem, cs);
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {

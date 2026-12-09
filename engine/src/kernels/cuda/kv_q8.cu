@@ -71,7 +71,14 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
         (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
     }
-    if (host.k_q != nullptr) {
+    if (host.cold != nullptr) {
+        const long long rpos = pos & (kKvColdRing - 1);
+        const long long rrow = ((rpos / page_size) * kv_heads + h) * page_size + (rpos % page_size);
+        const bool hybrid_k = (host.k_q == host.v_q);
+        ((is_v && !hybrid_k) ? host.cold->v_q : host.cold->k_q)[rrow * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) ((is_v && !hybrid_k) ? host.cold->v_scale : host.cold->k_scale)[rrow * groups + g] = sbits;
+        if (h == 0 && g == 0 && t == 0 && !is_v) host.cold->pos[rpos] = (int32_t) pos;
+    } else if (host.k_q != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
@@ -111,7 +118,14 @@ __device__ __forceinline__ void kv_append_q8_body(int8_t* __restrict__ k_q, int8
         (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
     }
-    if (host.k_q != nullptr) {
+    if (host.cold != nullptr) {
+        const long long rpos = pos & (kKvColdRing - 1);
+        const long long rrow = ((rpos / page_size) * kv_heads + h) * page_size + (rpos % page_size);
+        const bool hybrid_k = (host.k_q == host.v_q);
+        ((is_v && !hybrid_k) ? host.cold->v_q : host.cold->k_q)[rrow * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) ((is_v && !hybrid_k) ? host.cold->v_scale : host.cold->k_scale)[rrow * groups + g] = sbits;
+        if (h == 0 && g == 0 && t == 0 && !is_v) host.cold->pos[rpos] = (int32_t) pos;
+    } else if (host.k_q != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;

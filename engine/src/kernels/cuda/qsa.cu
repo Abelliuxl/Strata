@@ -135,7 +135,13 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
         k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
         v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
     }
-    if (host.k_pool != nullptr) {
+    if (host.cold != nullptr) {
+        const long long rpos = pos & (kKvColdRing - 1);
+        const long long rrow = ((rpos / page_size) * kv_heads + h) * page_size + (rpos % page_size);
+        host.cold->k_pool[rrow * head_dim + d] = f16_from_f32(kcur[i]);
+        host.cold->v_pool[rrow * head_dim + d] = f16_from_f32(vcur[i]);
+        if (i == 0) host.cold->pos[rpos] = (int32_t) pos;
+    } else if (host.k_pool != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         host.k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
         host.v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
@@ -161,7 +167,13 @@ __global__ void kv_append_steps_kernel(uint16_t* __restrict__ k_pool, uint16_t* 
         k_pool[row * head_dim + d] = kh;
         v_pool[row * head_dim + d] = vh;
     }
-    if (host.k_pool != nullptr) {
+    if (host.cold != nullptr) {
+        const long long rpos = pos & (kKvColdRing - 1);
+        const long long rrow = ((rpos / page_size) * kv_heads + h) * page_size + (rpos % page_size);
+        host.cold->k_pool[rrow * head_dim + d] = kh;
+        host.cold->v_pool[rrow * head_dim + d] = vh;
+        if (i == 0) host.cold->pos[rpos] = (int32_t) pos;
+    } else if (host.k_pool != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         host.k_pool[row * head_dim + d] = kh;
         host.v_pool[row * head_dim + d] = vh;
