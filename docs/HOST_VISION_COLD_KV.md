@@ -2,6 +2,8 @@
 
 This branch (`feat/host-vision-cold-ram-kv`) extends upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`v0.2.29` / engine `0.1.78`, `q4_lite` Qwen4-35B-A3B) to maximize throughput, 1M-context memory elasticity, and multimodal latency on 12 GiB VRAM / 30–32 GiB RAM hosts (validated on RTX 3080 12 GiB `sm_86` + Ryzen 7 7800X3D).
 
+The SSD-session branch adds [snapshots for idle Qwen4 conversations](QWEN4_SSD_SESSION.md).
+
 All features are opt-in via environment variables / CLI flags so upstream defaults remain bit-for-bit compatible and rebasing onto future `upstream/main` releases stays clean.
 
 ---
