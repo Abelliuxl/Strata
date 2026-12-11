@@ -858,6 +858,10 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
     group_ = parent.group_; rank_ = parent.rank_; mask_token_ = parent.mask_token_; theta_ = parent.theta_; eps_ = parent.eps_;
     taps_ = parent.taps_; vocab_ = parent.vocab_; q4_ = parent.q4_; tensors_ = parent.tensors_;
     blob_ = parent.blob_; blob_shared_ = true;
+    // Selector codebooks can be outside the shared GPU blob in the parent's mapped host allocation.
+    cb_dev_ = parent.cb_dev_;
+    cb_pred_off_ = parent.cb_pred_off_;
+    cb_succ_off_ = parent.cb_succ_off_;
     return make_streams(err) && alloc(err);
 }
 
